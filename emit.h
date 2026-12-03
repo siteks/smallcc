@@ -3,7 +3,7 @@
 
 #include <stdio.h>
 #include "ssa.h"
-#include "sx.h"
+#include "lower.h"
 
 /*
  * emit.h — Instruction selection: SSA IR → CPU4 assembly
@@ -19,7 +19,8 @@ void set_ann_source(const char *preprocessed_src);
 extern int flag_linemap;
 
 void emit_function(Function *f, FILE *out);
-void emit_globals(Sx *program, FILE *init_out, FILE *bss_out);
+void emit_static_data(const StaticObj *objs, FILE *init_out, FILE *bss_out);
+void emit_pending_strlits(FILE *out);
 // The 32-bit constants emit_function loaded with ldl (none unless the ISA has it).
 void emit_const_pool(FILE *out);
 

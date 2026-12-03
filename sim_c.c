@@ -13,7 +13,6 @@
 #include <string.h>
 #include <stdint.h>
 #include <ctype.h>
-#include <math.h>
 #include <stdbool.h>
 #include <stdarg.h>
 #include "isatool/isa_types.h"      /* tables generated from <arch>/isa.py */
@@ -271,7 +270,6 @@ static void print_profile(void)
  * still polls the busy bit, it just always sees it clear). */
 static uint32_t g_disp_mode      = 0;          /* 0xFF1C */
 static uint32_t g_disp_lut[256]  = {0};        /* 0xFF20 latches via index byte */
-static uint32_t g_perfcnt[16]    = {0};        /* 0xFF40-0xFF7C  (cycle counter at idx 0 mirrors g_cycles) */
 static uint32_t g_sdram_addr_w   = 0;          /* 0xFFA0 — word address into SDRAM */
 static uint32_t g_sdram_wdata    = 0;          /* 0xFFA4 */
 static uint32_t g_sdram_rdata    = 0;          /* 0xFFAC — last completed READ result */
@@ -300,7 +298,6 @@ static uint32_t mmio_read32(uint32_t a) {
         if (a == 0xFF24)                          return (uint32_t)g_curcore;
         if (a == 0xFF28)                          return (uint32_t)g_ncores;
     }
-    if (a >= 0xFF40 && a < 0xFF80 && (a & 3) == 0) return g_perfcnt[(a - 0xFF40) >> 2];
     if (a == 0xFFA0)                              return g_sdram_addr_w;
     if (a == 0xFFA4)                              return g_sdram_wdata;
     if (a == 0xFFAC)                              return g_sdram_rdata;
@@ -330,7 +327,6 @@ static void mmio_write32(uint32_t a, uint32_t v) {
         return;
     }
     if (a == 0xFF20) { g_disp_lut[(v >> 24) & 0xFF] = v & 0xFFFFFFu;          return; }
-    if (a == 0xFF80) { for (int i = 0; i < 16; i++) g_perfcnt[i] = 0;          return; }
     if (a == 0xFFA0) { g_sdram_addr_w = v & 0x7FFFFFu;                         return; }
     if (a == 0xFFA4) { g_sdram_wdata  = v;                                    return; }
     if (a == 0xFFA8) {
@@ -664,8 +660,6 @@ static void isa_encode(const IsaInstr *in, char ops[][MAX_NAME], int nops, int a
     for (int k = 0; k < in->len; k++) out[k] = (uint8_t)(w >> (8 * (in->len - 1 - k)));
 }
 
-static float  bits2float(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }
-static uint32_t float2bits(float f)  { uint32_t b; memcpy(&b, &f, 4); return b; }
 
 /* ------------------------------------------------------------------ */
 /* CPU4 assembler                                                       */
@@ -821,7 +815,6 @@ static void assemble_cpu4(const char *src)
                 }
                 continue;
             }
-            if (strcmp(mnem, "clearmem") == 0) continue;
 
             /* Pseudo-ops: operand permutations of a real instruction (ISA table). */
             char real_mnem[MAX_NAME];

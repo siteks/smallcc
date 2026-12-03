@@ -8,8 +8,18 @@
 #include "target.h"
 
 
+// A new `v = IK_CONST imm` placed just before inst; returns v. The caller
+// makes it an operand (and counts the use).
+static Value *const_before(Function *f, Inst *inst, int imm, ValType vt) {
+    Value *v = new_value(f, VAL_INST, vt);
+    Inst  *c = new_inst(f, inst->block, IK_CONST, v);
+    c->imm  = imm;
+    c->line = inst->line;
+    inst_insert_before(inst, c);
+    return v;
+}
+
 // ── Pass H support: frame-slot store→load forwarding ──────────────────────
-static int is_pure_kind(Inst *inst);
 static unsigned char *mark_live_values(Function *f);
 typedef struct { int off, size; Value *v; } SlotEnt;
 #define SLOT_MAX 48
@@ -36,8 +46,7 @@ static Value *slotmap_get(SlotMap *m, int off, int size) {
 }
 
 static void unlink_inst(Block *b, Inst *inst) {
-    if (inst->prev) inst->prev->next = inst->next; else b->head = inst->next;
-    if (inst->next) inst->next->prev = inst->prev; else b->tail = inst->prev;
+    inst_unlink(b, inst);
     inst->is_dead = 1;
 }
 
@@ -107,7 +116,7 @@ static int collect_escapes(Function *f, Range **out) {
     for (int bi = 0; bi < f->nblocks; bi++)
         for (Inst *inst = f->blocks[bi]->head; inst; inst = inst->next) {
             if (inst->is_dead) continue;
-            if (is_pure_kind(inst) && !(inst->dst->id < f->nvalues && live[inst->dst->id])) continue;
+            if (inst_is_pure(inst) && !(inst->dst->id < f->nvalues && live[inst->dst->id])) continue;
             for (int j = 0; j < inst->nops; j++) {
                 Value *v = val_resolve(inst->ops[j]);
                 if (v && v->kind == VAL_INST && v->def && v->def->kind == IK_ADDR && v->id < f->nvalues) {
@@ -143,23 +152,12 @@ static int escaped(Range *r, int nr, int off, int size) {
 // Which values have a live definition: mark-and-sweep from the impure
 // instructions (stores, calls, control flow) through operand defs.  Values
 // pre-coloured to a register count as live (IRC keeps their defs).
-static int is_pure_kind(Inst *inst) {
-    switch (inst->kind) {
-    case IK_STORE: case IK_CALL: case IK_ICALL: case IK_BR: case IK_JMP:
-    case IK_RET: case IK_SWITCH: case IK_PUTCHAR: case IK_MEMCPY:
-        return 0;
-    case IK_LOAD:
-        return !inst->is_volatile && inst->dst != NULL;
-    default:
-        return inst->dst != NULL;
-    }
-}
 static unsigned char *mark_live_values(Function *f) {
     unsigned char *live = calloc(f->nvalues + 1, 1);
     for (int bi = 0; bi < f->nblocks; bi++)
         for (Inst *inst = f->blocks[bi]->head; inst; inst = inst->next) {
             if (inst->is_dead) continue;
-            int root = !is_pure_kind(inst) || (inst->dst && inst->dst->phys_reg >= 0);
+            int root = !inst_is_pure(inst) || (inst->dst && inst->dst->phys_reg >= 0);
             if (!root) continue;
             if (inst->dst && inst->dst->id < f->nvalues) live[inst->dst->id] = 1;
             for (int j = 0; j < inst->nops; j++) {
@@ -435,11 +433,7 @@ void legalize_function(Function *f) {
             // Integer NEG: emit.c handles natively with F1b `neg rd`.
             if (inst->kind == IK_NEG && inst->dst->vtype != VT_F32) continue;
 
-            Value *zero_v = new_value(f, VAL_INST, inst->dst->vtype);
-            Inst  *zero_i = new_inst(f, b, IK_CONST, zero_v);
-            zero_i->imm   = 0;
-            zero_i->line  = inst->line;
-            inst_insert_before(inst, zero_i);
+            Value *zero_v = const_before(f, inst, 0, inst->dst->vtype);
 
             Value  *src      = inst->ops[0];
             Value **new_ops  = arena_alloc(2 * sizeof(Value *));
@@ -460,22 +454,20 @@ void legalize_function(Function *f) {
         }
     }
 
-    // ── Pass D: Lower IK_ZEXT / IK_TRUNC to IK_CONST + IK_AND ─────────
+    // ── Pass D: Lower IK_TRUNC to IK_CONST + IK_AND ───────────────────
     // emit.c previously used PUSH_SCRATCH for the AND mask register,
     // hiding the register traffic from IRC.  Insert an explicit IK_CONST
     // so IRC allocates a physical register for the mask, then replace the
-    // zext/trunc with IK_AND.  When mask_size >= 4, no masking is needed.
+    // trunc with IK_AND.  When mask_size >= 4, no masking is needed.
     for (int bi = 0; bi < f->nblocks; bi++) {
         Block *b = f->blocks[bi];
         for (Inst *inst = b->head; inst; inst = inst->next) {
             if (inst->is_dead) continue;
-            if (inst->kind != IK_ZEXT && inst->kind != IK_TRUNC) continue;
+            if (inst->kind != IK_TRUNC) continue;
             if (!inst->dst || inst->nops < 1) continue;
 
-            Value *src_val  = inst->ops[0] ? val_resolve(inst->ops[0]) : NULL;
-            int    src_size = src_val ? vtype_size(src_val->vtype) : 2;
-            int    dst_size = vtype_size(inst->dst->vtype);
-            int    mask_size = (inst->kind == IK_ZEXT) ? src_size : dst_size;
+            Value *src_val   = inst->ops[0] ? val_resolve(inst->ops[0]) : NULL;
+            int    mask_size = vtype_size(inst->dst->vtype);
             if (mask_size >= 4) continue;  // 32-bit; no masking needed
 
             int mask_val = (mask_size == 1) ? 0xff : 0xffff;
@@ -502,13 +494,9 @@ void legalize_function(Function *f) {
             }
 
             // Insert %mask = IK_CONST mask_val before this instruction
-            Value *mask_v = new_value(f, VAL_INST, VT_I16);
-            Inst  *mask_i = new_inst(f, b, IK_CONST, mask_v);
-            mask_i->imm   = mask_val;
-            mask_i->line  = inst->line;
-            inst_insert_before(inst, mask_i);
+            Value *mask_v = const_before(f, inst, mask_val, VT_I16);
 
-            // Replace the ZEXT/TRUNC in-place with IK_AND(src, mask)
+            // Replace the TRUNC in-place with IK_AND(src, mask)
             inst->kind = IK_AND;
             inst_add_op(inst, mask_v);  // ops[0]=src already; ops[1]=mask
         }
@@ -590,11 +578,7 @@ void legalize_function(Function *f) {
 
                 if (combined != c2) {
                     // Need a new constant; replace ops[1] with IK_CONST(combined)
-                    Value *new_mask_v = new_value(f, VAL_INST, VT_I16);
-                    Inst  *new_mask_i = new_inst(f, b, IK_CONST, new_mask_v);
-                    new_mask_i->imm  = combined;
-                    new_mask_i->line = inst->line;
-                    inst_insert_before(inst, new_mask_i);
+                    Value *new_mask_v = const_before(f, inst, combined, VT_I16);
                     Value *old1 = val_resolve(inst->ops[1]);
                     if (old1 && old1->kind == VAL_INST) old1->use_count--;
                     inst->ops[1] = new_mask_v;
@@ -761,6 +745,38 @@ void legalize_function(Function *f) {
 
 }
 
+// Pass F's decision: must constant k, operand j of inst, become an IK_CONST
+// because emission has no immediate form for it there? Integer compares are
+// never materialised (emission's compare+branch fusion handles them).
+static int passf_materialize(Inst *inst, int j, int k) {
+    switch (inst->kind) {
+    case IK_OR: case IK_XOR:
+    case IK_MUL: case IK_DIV: case IK_UDIV:
+    case IK_MOD: case IK_UMOD:
+    case IK_SHL: case IK_SHR: case IK_USHR:
+    case IK_FADD: case IK_FSUB: case IK_FMUL: case IK_FDIV:
+    case IK_FLT:  case IK_FLE:  case IK_FEQ:  case IK_FNE:
+        // The F0b immediate forms (P18 mulli, P19 general) and the shift
+        // peepholes (P11/P13) take what fits. Float compares: FEQ/FNE emit
+        // as integer eq/ne; FLT/FLE have no immediate form, but a zero
+        // operand is a 1-byte zeroN, so only larger values are worth a
+        // register.
+        if (inst->kind == IK_MOD && j == 0) return 1;      // no reverse signed mod
+        return !isa_imm_fits(passf_imm_mnem(inst->kind), 0, k);
+    case IK_ADD: case IK_SUB:
+        // SUB(k, x) is rsubli; everything else is an add of k or -k, which
+        // P2/P3/P4 emit as inc/dec, addi or addli.
+        if (inst->kind == IK_SUB && j == 0) return !isa_imm_fits("rsubli", 0, k);
+        return !isa_imm_fits("addli", 0, inst->kind == IK_SUB ? -k : k);
+    case IK_AND:
+        // P14 takes any constant andli's sign-extended immediate holds
+        // (andi for small in-place masks); P8 handles 0xFFFF (zxw).
+        return !(isa_imm_fits("andli", 0, k) || k == 0xffff);
+    default:
+        return 0;
+    }
+}
+
 // Materialize VAL_CONST operands that no compact emit-time encoding can
 // absorb, as explicit IK_CONST instructions.  Called at the start of the
 // post-OOS pipeline (so CSE dedupes and LICM hoists them) and again from
@@ -790,89 +806,22 @@ void legalize_materialize_consts(Function *f) {
                     Value *v = inst->ops[vi] ? val_resolve(inst->ops[vi]) : NULL;
                     if (v && v->kind == VAL_CONST) {
                         ValType vt = v->vtype != VT_VOID ? v->vtype : VT_I32;
-                        Value *cv = new_value(f, VAL_INST, vt);
-                        Inst  *ci = new_inst(f, b, IK_CONST, cv);
-                        ci->imm  = v->iconst;
-                        ci->line = inst->line;
-                        inst_insert_before(inst, ci);
+                        Value *cv = const_before(f, inst, v->iconst, vt);
                         inst->ops[vi] = cv;
                         cv->use_count++;
                     }
                     continue;
                 }
                 if (inst->is_dead || inst->nops < 2 || !inst->dst) continue;
-                // Only binary ALU and bitwise (not comparisons — P5+ handles those)
-                switch (inst->kind) {
-                case IK_OR: case IK_XOR:
-                case IK_MUL: case IK_DIV: case IK_UDIV:
-                case IK_MOD: case IK_UMOD:
-                case IK_SHL: case IK_SHR: case IK_USHR:
-                case IK_FADD: case IK_FSUB: case IK_FMUL: case IK_FDIV:
-                case IK_FLT:  case IK_FLE:  case IK_FEQ:  case IK_FNE:
-                    // Float compares: FEQ/FNE emit as integer eq/ne (P17/P19 take
-                    // |k| ≤ 255); FLT/FLE have no immediate form, but a zero
-                    // operand is a 1-byte zeroN, so only larger values are worth
-                    // a register.
-                    // F0b immediate handles |k| ≤ 255 (P18 mulli, P19 general);
-                    // P11/P13 handle SHL/SHR/USHR shifts via resolve_const.
-                    // Only materialize constants outside those ranges.
-                    for (int j = 0; j < inst->nops; j++) {
-                        Value *v = inst->ops[j] ? val_resolve(inst->ops[j]) : NULL;
-                        if (!v || v->kind != VAL_CONST) continue;
-                        int k = v->iconst;
-                        if (isa_imm_fits(passf_imm_mnem(inst->kind), 0, k)) continue;  // an immediate form takes it
-                        int is_cmp = inst->kind == IK_FLT || inst->kind == IK_FLE ||
-                                     inst->kind == IK_FEQ || inst->kind == IK_FNE;
-                        Value *cv = new_value(f, VAL_INST, is_cmp ? v->vtype : inst->dst->vtype);
-                        Inst  *ci = new_inst(f, b, IK_CONST, cv);
-                        ci->imm  = v->iconst;
-                        ci->line = inst->line;
-                        inst_insert_before(inst, ci);
-                        inst->ops[j] = cv;
-                        cv->use_count++;
-                    }
-                    break;
-                case IK_ADD: case IK_SUB:
-                    // P2/P3/P4 handle |k| ≤ 511; materialize only larger constants
-                    for (int j = 0; j < inst->nops; j++) {
-                        Value *v = inst->ops[j] ? val_resolve(inst->ops[j]) : NULL;
-                        if (!v || v->kind != VAL_CONST) continue;
-                        int k = v->iconst;
-                        if (inst->kind == IK_SUB && j == 1) k = -k;
-                        // Historical threshold: twice addli's range (CPU4
-                        // +-511). Constants just beyond addli take emit's
-                        // fallback; worth retuning.
-                        long alo, ahi;
-                        if (isa_imm_range("addli", 0, &alo, &ahi) && k >= 2 * alo && k <= 2 * ahi + 1) continue;
-                        Value *cv = new_value(f, VAL_INST, inst->dst->vtype);
-                        Inst  *ci = new_inst(f, b, IK_CONST, cv);
-                        ci->imm  = v->iconst;
-                        ci->line = inst->line;
-                        inst_insert_before(inst, ci);
-                        inst->ops[j] = cv;
-                        cv->use_count++;
-                    }
-                    break;
-                case IK_AND:
-                    // P14 takes any constant andli's sign-extended immediate holds
-                    // (andi for small in-place masks); P8 handles 0xFFFF
-                    for (int j = 0; j < inst->nops; j++) {
-                        Value *v = inst->ops[j] ? val_resolve(inst->ops[j]) : NULL;
-                        if (!v || v->kind != VAL_CONST) continue;
-                        int k = v->iconst;
-                        if (isa_imm_fits("andli", 0, k)) continue;  // P14 andi/andli
-                        if (k == 0xffff) continue;  // P8 zxw
-                        Value *cv = new_value(f, VAL_INST, inst->dst->vtype);
-                        Inst  *ci = new_inst(f, b, IK_CONST, cv);
-                        ci->imm  = v->iconst;
-                        ci->line = inst->line;
-                        inst_insert_before(inst, ci);
-                        inst->ops[j] = cv;
-                        cv->use_count++;
-                    }
-                    break;
-                default:
-                    break;
+                for (int j = 0; j < inst->nops; j++) {
+                    Value *v = inst->ops[j] ? val_resolve(inst->ops[j]) : NULL;
+                    if (!v || v->kind != VAL_CONST) continue;
+                    if (!passf_materialize(inst, j, v->iconst)) continue;
+                    int is_cmp = inst->kind == IK_FLT || inst->kind == IK_FLE ||
+                                 inst->kind == IK_FEQ || inst->kind == IK_FNE;
+                    Value *cv = const_before(f, inst, v->iconst, is_cmp ? v->vtype : inst->dst->vtype);
+                    inst->ops[j] = cv;
+                    cv->use_count++;
                 }
             }
         }

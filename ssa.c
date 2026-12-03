@@ -95,6 +95,43 @@ void inst_insert_after(Inst *prev, Inst *ins) {
     prev->next = ins;
 }
 
+// The one integer constant folder: braun.c folds with it at construction and
+// emit.c at emission (P7). IK_SHR is the arithmetic shift, IK_USHR the logical.
+int fold_int_binop(InstKind kind, int32_t a, int32_t b, int32_t *result) {
+    uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
+    switch (kind) {
+    case IK_ADD:  *result = a + b;  return 1;
+    case IK_SUB:  *result = a - b;  return 1;
+    case IK_MUL:  *result = a * b;  return 1;
+    case IK_AND:  *result = a & b;  return 1;
+    case IK_OR:   *result = a | b;  return 1;
+    case IK_XOR:  *result = a ^ b;  return 1;
+    case IK_SHL:  *result = (int32_t)(ua << (ub & 31)); return 1;
+    case IK_SHR:  *result = a >> (ub & 31); return 1;   // signed; IK_USHR is logical
+    case IK_USHR: *result = (int32_t)(ua >> (ub & 31)); return 1;
+    case IK_EQ:   *result = (a == b); return 1;
+    case IK_NE:   *result = (a != b); return 1;
+    case IK_LT:   *result = (a < b);  return 1;
+    case IK_ULT:  *result = (ua < ub); return 1;
+    case IK_LE:   *result = (a <= b);  return 1;
+    case IK_ULE:  *result = (ua <= ub); return 1;
+    default:      return 0;
+    }
+}
+
+void inst_unlink(Block *b, Inst *inst) {
+    if (inst->prev) inst->prev->next = inst->next; else b->head = inst->next;
+    if (inst->next) inst->next->prev = inst->prev; else b->tail = inst->prev;
+}
+
+void unlink_dead_insts(Function *f) {
+    for (int bi = 0; bi < f->nblocks; bi++) {
+        Block *b = f->blocks[bi];
+        for (Inst *inst = b->head; inst; inst = inst->next)
+            if (inst->is_dead) inst_unlink(b, inst);
+    }
+}
+
 int vtype_size(ValType vt) {
     switch (vt) {
     case VT_I8:  case VT_U8:  return 1;
@@ -159,7 +196,7 @@ static const char *instname(InstKind k) {
         "shl","shr","ushr","and","or","xor","neg","not",
         "lt","ult","le","ule","eq","ne",
         "fadd","fsub","fmul","fdiv","flt","fle","feq","fne",
-        "itof","frecip","frsqrt","ftoi","sext8","sext16","zext","trunc",
+        "itof","frecip","frsqrt","ftoi","sext8","sext16","trunc",
         "load","store","addr","gaddr","memcpy",
         "call","icall","putchar",
         "br","jmp","ret","switch",

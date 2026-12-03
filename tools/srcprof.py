@@ -18,8 +18,9 @@ instructions per invocation, which is what sizing an offload block needs.
   tools/srcprof.py --arch cpu5 --html prof.html prog.c     # heatmap page
   tools/srcprof.py --arch cpu5 --per 76800 --top 40 prog.c # costs per pixel
 """
-import argparse, collections, html, json, os, re, subprocess, sys, tempfile
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+import argparse, collections, html, json, os, re, sys, tempfile
+import harness
+from harness import ROOT
 
 SRC_RE = re.compile(r'^\s*;\s*@src\s+(.*)$')
 DIRECTIVES = ('byte', 'word', 'long', 'allocb', 'allocw', 'allocl', 'align')
@@ -27,14 +28,16 @@ DIRECTIVES = ('byte', 'word', 'long', 'allocb', 'allocw', 'allocl', 'align')
 
 def run(arch, srcs, cflags, sim_args, maxsteps, tmp):
     asm = os.path.join(tmp, 'p.s')
-    subprocess.run([os.path.join(ROOT, 'smallcc'), '-arch', arch, '-g', *cflags, '-o', asm, *srcs], check=True)
+    p = harness.compile(arch, srcs, asm, ['-g', *cflags])
+    sys.stderr.write(p.stderr)
+    if p.returncode:
+        sys.exit(f'smallcc failed (exit {p.returncode})')
     pc, im = os.path.join(tmp, 'p.pc'), os.path.join(tmp, 'p.imap')
-    r = subprocess.run([os.path.join(ROOT, 'sim_c'), '-arch', arch, '-maxsteps', str(maxsteps), *sim_args,
-                        '-pccount', pc, '-imap', im, asm], capture_output=True, text=True)
+    r = harness.run_sim(arch, asm, [*sim_args, '-pccount', pc, '-imap', im], maxsteps)
     if 'H:1' not in r.stdout:
         sys.exit('sim_c did not halt:\n' + r.stdout[-400:] + r.stderr[-400:])
-    counts = {int(a, 16): int(c) for a, c in (l.split() for l in open(pc))}
-    imap = [(int(a, 16), m) for a, n, m in (l.split() for l in open(im))]
+    counts = harness.read_pccount(pc)
+    imap = [(a, m) for a, _, m in harness.read_imap(im)]
     return asm, counts, imap
 
 

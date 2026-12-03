@@ -275,10 +275,6 @@ static IGraph *ig_new(int nv) {
     return g;
 }
 
-static void ig_free(IGraph *g) {
-    (void)g; // arena-allocated; nothing to free
-}
-
 static void ig_add_edge(IGraph *g, int u, int v) {
     if (u == v) return;
     if (u >= g->nv || v >= g->nv) return;
@@ -362,21 +358,20 @@ static void coalesce_copies(IGraph *g, Function *f, int K) {
             Block *b = f->blocks[bi];
             for (Inst *inst = b->head; inst; inst = inst->next) {
                 if (inst->kind != IK_COPY || inst->is_dead || inst->nops < 1) continue;
-                const int is_copy = 1;   // (a two-address accumulate op once shared this path)
                 Value *vdst = val_resolve(inst->dst);
                 Value *vsrc = val_resolve(inst->ops[0]);
-                if (!vdst || !vsrc || vdst == vsrc) { if (is_copy) { inst->is_dead = 1; changed = 1; } continue; }
+                if (!vdst || !vsrc || vdst == vsrc) { inst->is_dead = 1; changed = 1; continue; }
                 if (vdst->kind != VAL_INST || vsrc->kind != VAL_INST) continue;
                 if (vdst->id < 0 || vsrc->id < 0 ||
                     vdst->id >= g->nv || vsrc->id >= g->nv) continue;
 
                 int u = ig_find(g, vdst->id);
                 int v = ig_find(g, vsrc->id);
-                if (u == v) { if (is_copy) { inst->is_dead = 1; changed = 1; } continue; }
+                if (u == v) { inst->is_dead = 1; changed = 1; continue; }
 
                 // Both precolored: only coalesce if same forced register
                 if (g->precolored[u] >= 0 && g->precolored[v] >= 0) {
-                    if (g->precolored[u] == g->precolored[v] && is_copy)
+                    if (g->precolored[u] == g->precolored[v])
                         { inst->is_dead = 1; changed = 1; }
                     continue;
                 }
@@ -393,7 +388,7 @@ static void coalesce_copies(IGraph *g, Function *f, int K) {
 
                 if (can_coalesce_george(g, u, v, K)) {
                     ig_merge(g, u, v);
-                    if (is_copy) inst->is_dead = 1;
+                    inst->is_dead = 1;
                     changed = 1;
                 }
             }
@@ -644,6 +639,10 @@ static int assign_colors(IGraph *g, Function *f, int K, int pessimistic,
             Value *src = NULL;
             if (c1 && !c0) src = o0;
             else if (c0 && !c1) src = o1;
+            // ADD/SUB: only when the in-place form (inc/dec/addi) will take
+            // the constant; addli is three-address and needs no hint.
+            if ((def->kind == IK_ADD || def->kind == IK_SUB) &&
+                !isa_imm_fits("addi", 0, def->kind == IK_SUB ? -k : k)) src = NULL;
             if (src && src->kind == VAL_INST && src->id >= 0 && src->id < nv)
                 copy_hint[i] = src->id;
         }
@@ -1108,19 +1107,6 @@ static void rewrite_spills(Function *f, IGraph *g) {
 // Simple DCE: remove pure instructions with no uses
 // ============================================================
 
-static int is_pure_inst(Inst *inst) {
-    switch (inst->kind) {
-        case IK_STORE: case IK_CALL: case IK_ICALL:
-        case IK_BR: case IK_JMP: case IK_RET: case IK_SWITCH:
-        case IK_PUTCHAR: case IK_MEMCPY:
-            return 0;
-        case IK_LOAD:
-            return !inst->is_volatile && inst->dst != NULL;   // a volatile read happens even if unused
-        default:
-            return inst->dst != NULL;
-    }
-}
-
 static void dce_pass(Function *f) {
     int nv = f->nvalues;
 
@@ -1144,20 +1130,7 @@ static void dce_pass(Function *f) {
     // their operand references create spurious live ranges and interference.
     // Do NOT decrement use_counts here — CSE/copy_prop already recounted
     // use_counts excluding dead instructions.
-    for (int bi = 0; bi < f->nblocks; bi++) {
-        Block *b = f->blocks[bi];
-        Inst *inst = b->head;
-        while (inst) {
-            Inst *next = inst->next;
-            if (inst->is_dead) {
-                if (inst->prev) inst->prev->next = inst->next;
-                else            b->head = inst->next;
-                if (inst->next) inst->next->prev = inst->prev;
-                else            b->tail = inst->prev;
-            }
-            inst = next;
-        }
-    }
+    unlink_dead_insts(f);
 
     // Iteratively remove dead pure instructions
     int changed = 1;
@@ -1168,7 +1141,7 @@ static void dce_pass(Function *f) {
             Inst *inst = b->head;
             while (inst) {
                 Inst *next = inst->next;
-                if (!inst->is_dead && is_pure_inst(inst) &&
+                if (!inst->is_dead && inst_is_pure(inst) &&
                     inst->dst && inst->dst->use_count == 0) {
                     // Remove this instruction
                     inst->is_dead = 1;
@@ -1179,10 +1152,7 @@ static void dce_pass(Function *f) {
                             v->use_count--;
                     }
                     // Unlink from block
-                    if (inst->prev) inst->prev->next = inst->next;
-                    else            b->head = inst->next;
-                    if (inst->next) inst->next->prev = inst->prev;
-                    else            b->tail = inst->prev;
+                    inst_unlink(b, inst);
                     changed = 1;
                 }
                 inst = next;
@@ -1397,8 +1367,7 @@ static void coalesce_spill_slots(Function *f) {
             if (only && !redefined && !xb->live_out) only = 0;
         }
         Block *b = S->block;
-        if (S->prev) S->prev->next = S->next; else b->head = S->next;
-        if (S->next) S->next->prev = S->prev; else b->tail = S->prev;
+        inst_unlink(b, S);
         S->is_dead = 1;
         if (only)
             for (int c = 0; c < nc; c++) chain[c]->is_dead = 1;     // the copies and L
@@ -1533,7 +1502,6 @@ void irc_allocate(Function *f) {
                 if (g->color[i] >= 0)
                     f->values[i]->phys_reg = g->color[i];
             }
-            ig_free(g);
             record_function_clobbers(f);
             coalesce_spill_slots(f);
             break;
@@ -1575,7 +1543,6 @@ void irc_allocate(Function *f) {
         // Re-run liveness on the expanded function (old live_in/live_out stay in arena)
         compute_liveness(f);
 
-        ig_free(g);
 
         if (iter == max_iter - 1)
             error("IRC: %s failed to converge after %d iterations "

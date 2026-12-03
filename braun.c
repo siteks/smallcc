@@ -12,7 +12,6 @@
 #include <stdlib.h>
 #include "braun.h"
 #include "ssa.h"
-#include "sx.h"
 #include "smallcc.h"
 #include "cpu4/fpu_model.h"
 #include "lower.h"
@@ -20,126 +19,26 @@
 #include "target.h"
 
 // ============================================================
-// Cross-TU string literal dedup table: (data,len) → assigned _lN id.
-// Shared by braun.c (function-body literals) and lower.c (global-
-// initializer strref literals) so identical strings get one label and
-// one copy of the data bytes. Data pointers live in the arena (never
-// freed), so they remain valid across TUs.
-// ============================================================
-
-typedef struct { const char *data; int len; int id; } StrLitKey;
-static StrLitKey *g_slmap;
-static int        g_nslmap, g_slmap_cap;
-
-// Return the id already assigned to (data,len), or -1 if unseen.
-int strlit_lookup(const char *data, int len) {
-    for (int i = 0; i < g_nslmap; i++)
-        if (g_slmap[i].len == len && memcmp(g_slmap[i].data, data, len) == 0)
-            return g_slmap[i].id;
-    return -1;
-}
-
-// Record a newly assigned (data,len) → id mapping.
-void strlit_register(const char *data, int len, int id) {
-    if (g_nslmap >= g_slmap_cap) {
-        int nc = g_slmap_cap ? g_slmap_cap * 2 : 16;
-        StrLitKey *nb = arena_alloc(nc * sizeof(StrLitKey));
-        memcpy(nb, g_slmap, g_nslmap * sizeof(StrLitKey));
-        g_slmap     = nb;
-        g_slmap_cap = nc;
-    }
-    g_slmap[g_nslmap].data = data;
-    g_slmap[g_nslmap].len  = len;
-    g_slmap[g_nslmap].id   = id;
-    g_nslmap++;
-}
-
-// ============================================================
-// String literal accumulator (flushed by braun_emit_strlits)
-// ============================================================
-
-typedef struct { int id; const char *data; int len; } BStrLit;
-static BStrLit *g_strlits;
-static int      g_nstrlits;
-static int      g_strlit_cap;
-
-static void strlits_push(int id, const char *data, int len) {
-    if (g_nstrlits >= g_strlit_cap) {
-        int nc = g_strlit_cap ? g_strlit_cap * 2 : 16;
-        BStrLit *nb = arena_alloc(nc * sizeof(BStrLit));
-        memcpy(nb, g_strlits, g_nstrlits * sizeof(BStrLit));
-        g_strlits    = nb;
-        g_strlit_cap = nc;
-    }
-    g_strlits[g_nstrlits].id   = id;
-    g_strlits[g_nstrlits].data = data;
-    g_strlits[g_nstrlits].len  = len;
-    g_nstrlits++;
-}
-
-// ============================================================
-// Static local variable accumulator (flushed by braun_emit_strlits)
+// Static locals
 // ============================================================
 //
 // Each static local is laid out when its declaration is compiled, by the
-// same routine as globals (lower_static_data), into the data-section form
-// (gvar "_lsN" size init) that emit_globals and irsim_populate_globals take.
+// same routine as globals (lower_static_data). The driver collects the list
+// after each function with braun_take_static_locals.
 
-static Sx  *g_static_locals;          // (program gvar...)
-static Sx **g_sl_tail;
-static int  g_nsl;
-static int *g_cur_strlit_id;          // the running _lN counter of the current compile
-
-// A string literal's label, registered with this function's literals if new.
-static const char *braun_intern_strlit(const char *data, int len) {
-    int lid = strlit_lookup(data, len);
-    if (lid < 0) {
-        lid = (*g_cur_strlit_id)++;
-        strlit_register(data, len, lid);
-        strlits_push(lid, data, len);
-    }
-    char buf[32]; snprintf(buf, sizeof(buf), "_l%d", lid);
-    return arena_strdup(buf);
-}
+static StaticObj  *g_static_locals;
+static StaticObj **g_sl_tail = &g_static_locals;
 
 static void static_locals_push(Symbol *sym, Node *init) {
-    if (!g_static_locals) {
-        g_static_locals = sx_list(1, sx_sym("program"));
-        g_sl_tail = &g_static_locals->cdr;
-    }
-    Sx *gv = lower_static_data(sym_label(sym), sym->type, init, braun_intern_strlit);
-    *g_sl_tail = sx_cons(gv, NULL);
-    g_sl_tail = &(*g_sl_tail)->cdr;
-    g_nsl++;
+    *g_sl_tail = lower_static_data(sym_label(sym), sym->type, init);
+    g_sl_tail  = &(*g_sl_tail)->next;
 }
 
-int braun_nstrlits(void) { return g_nstrlits; }
-
-void braun_get_strlit(int i, char label_buf[32], const char **data, int *len) {
-    snprintf(label_buf, 32, "_l%d", g_strlits[i].id);
-    *data = g_strlits[i].data;
-    *len  = g_strlits[i].len;
-}
-
-// The static locals compiled since the last braun_emit_strlits, as
-// (program gvar...), or NULL; for irsim_populate_globals.
-Sx *braun_static_locals_sx(void) { return g_nsl ? g_static_locals : NULL; }
-
-void braun_emit_strlits(FILE *init_out, FILE *bss_out) {
-    // String literals are always initialized RODATA.
-    for (int i = 0; i < g_nstrlits; i++) {
-        fprintf(init_out, "_l%d:", g_strlits[i].id);
-        const char *data = g_strlits[i].data;
-        int len = g_strlits[i].len;
-        for (int j = 0; j < len; j++)
-            fprintf(init_out, "\n    byte %d", (unsigned char)data[j]);
-        fprintf(init_out, "\n    byte 0\n");
-    }
-    g_nstrlits = 0;
-    // Static locals, split into initialised data and BSS like globals.
-    if (g_nsl) emit_globals(g_static_locals, init_out, bss_out);
+StaticObj *braun_take_static_locals(void) {
+    StaticObj *list = g_static_locals;
     g_static_locals = NULL;
-    g_nsl = 0;
+    g_sl_tail = &g_static_locals;
+    return list;
 }
 
 
@@ -149,7 +48,6 @@ void braun_emit_strlits(FILE *init_out, FILE *bss_out) {
 
 typedef struct {
     const char *name;       // function name (mangled label)
-    Node       *func_decl;  // ND_DECLARATION with is_func_defn
     Symbol    **param_syms; // callee's parameter Symbol* array
     int         nparams;
     Node       *body;       // ND_COMPSTMT body (for straight-line prefix walk)
@@ -232,7 +130,7 @@ static Node *inline_qualify(Node *func_decl) {
     Type *ret_type = ftype->u.fn.ret;
     int is_void = ret_type && ret_type->base == TB_VOID;
 
-    // Struct return — skip (hidden sret pointer)
+    // Struct return: left to the cf_qualify path, which handles the result slot
     if (ret_type && ret_type->base == TB_STRUCT) return NULL;
 
     if (body->kind != ND_COMPSTMT) return NULL;
@@ -274,6 +172,9 @@ static Node *inline_qualify(Node *func_decl) {
                 if (istype_array(sy->type)) return NULL;
                 if (sy->type->base == TB_STRUCT) return NULL;
                 if (istype_function(sy->type)) return NULL;
+                // A volatile local lives in memory and needs a frame slot in
+                // the caller, which only the cf_qualify path provides.
+                if (type_is_volatile(sy->type)) return NULL;
             }
             continue;
         }
@@ -355,7 +256,7 @@ static int cf_qualify(Node *func_decl) {
     return ok;
 }
 
-void braun_register_inline_candidate(Node *func_decl, int tu_index) {
+void braun_register_inline_candidate(Node *func_decl) {
     if (g_ninline >= MAX_INLINE) return;
 
     Node *ret_expr = inline_qualify(func_decl);
@@ -376,23 +277,16 @@ void braun_register_inline_candidate(Node *func_decl, int tu_index) {
 
     const char *label = sym_label(fsym);
 
-    // Collect param symbols sorted by offset
+    // Param symbols, in declaration order (the order the scope lists them)
     Symbol *psyms[INLINE_MAX_PARAMS]; int np = 0;
-    if (body->symtable) {
+    if (body->symtable)
         for (Symbol *s = body->symtable->symbols; s; s = s->next)
             if (s->kind == SYM_PARAM && s->ns == NS_IDENT && np < INLINE_MAX_PARAMS)
                 psyms[np++] = s;
-        for (int i = 0; i < np - 1; i++)
-            for (int j = i + 1; j < np; j++)
-                if (psyms[i]->offset > psyms[j]->offset) {
-                    Symbol *tmp = psyms[i]; psyms[i] = psyms[j]; psyms[j] = tmp;
-                }
-    }
 
     InlineCandidate *ic = &g_inline[g_ninline++];
     ic->name = label;
     ic->file = token_ctx.filename;
-    ic->func_decl = func_decl;
     ic->nparams = np;
     ic->body = body;
     ic->ret_expr = (ret_expr == body) ? NULL : ret_expr;   // NULL: void function
@@ -424,8 +318,6 @@ typedef struct {
 
 typedef struct {
     Function *f;
-    int       tu_index;
-    int      *strlit_id;
 
     // Address-taken local/param symbols (not SSA-promoted)
     Symbol  **addr_taken;
@@ -778,29 +670,11 @@ static void seal_block(BraunCtx *ctx, Block *b) {
 // Emit helpers (reused patterns)
 // ============================================================
 
-static bool can_fold_binop(InstKind kind) {
-    switch (kind) {
-    case IK_ADD: case IK_SUB: case IK_MUL:
-    case IK_AND: case IK_OR:  case IK_XOR:
-    case IK_SHL: case IK_SHR: case IK_USHR:
-    case IK_EQ:  case IK_NE:
-    case IK_LT:  case IK_ULT:
-    case IK_LE:  case IK_ULE:
-    case IK_FADD: case IK_FSUB: case IK_FMUL: case IK_FDIV:
-    case IK_FLT:  case IK_FLE:  case IK_FEQ:  case IK_FNE:
-        return true;
-    default: return false;
-    }
-}
-
-// Fold a float binop on IEEE-754 bit patterns.  Host single-precision
-// arithmetic is what sim_c and the RTL compute (round-to-nearest, no
-// extended precision on the host targets we build on); x/0 gives inf as it
-// does on the target.
+// Fold a float binop on IEEE-754 bit patterns with the target's own
+// arithmetic (cpu4/fpu_model.h), not the host's: RNE with flush-to-zero,
+// fdiv as the seed multiply, sign-magnitude compares, eq/ne as the bit
+// patterns (that is how they are emitted).
 static int32_t fold_fbinop(InstKind kind, int32_t a, int32_t b) {
-    // The target's own arithmetic (cpu4/fpu_model.h), not the host's: RNE
-    // with flush-to-zero, fdiv as the seed multiply, sign-magnitude compares,
-    // eq/ne as the bit patterns (that is how they are emitted).
     uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
     switch (kind) {
     case IK_FADD: return (int32_t)cpu4_fadd(ua, ub);
@@ -810,33 +684,19 @@ static int32_t fold_fbinop(InstKind kind, int32_t a, int32_t b) {
     case IK_FLT:  return (int32_t)cpu4_flt(ua, ub);
     case IK_FLE:  return (int32_t)cpu4_fle(ua, ub);
     case IK_FEQ:  return ua == ub ? 1 : 0;
-    case IK_FNE:  return ua != ub ? 1 : 0;
-    default: return 0;
+    default:      return ua != ub ? 1 : 0;     // IK_FNE
     }
 }
 
-static int32_t fold_binop(InstKind kind, int32_t a, int32_t b) {
-    uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
+// Fold kind(a, b) on constants into *out; false if this kind is not folded.
+static bool fold_binop(InstKind kind, int32_t a, int32_t b, int32_t *out) {
     switch (kind) {
     case IK_FADD: case IK_FSUB: case IK_FMUL: case IK_FDIV:
     case IK_FLT:  case IK_FLE:  case IK_FEQ:  case IK_FNE:
-        return fold_fbinop(kind, a, b);
-    case IK_ADD:  return a + b;
-    case IK_SUB:  return a - b;
-    case IK_MUL:  return a * b;
-    case IK_AND:  return a & b;
-    case IK_OR:   return a | b;
-    case IK_XOR:  return a ^ b;
-    case IK_SHL:  return (int32_t)(ua << (ub & 31));
-    case IK_SHR:  return a >> (ub & 31);               // signed (braun emits IK_USHR for unsigned)
-    case IK_USHR: return (int32_t)(ua >> (ub & 31));
-    case IK_EQ:   return a == b ? 1 : 0;
-    case IK_NE:   return a != b ? 1 : 0;
-    case IK_LT:   return a < b ? 1 : 0;
-    case IK_ULT:  return ua < ub ? 1 : 0;
-    case IK_LE:   return a <= b ? 1 : 0;
-    case IK_ULE:  return ua <= ub ? 1 : 0;
-    default: return 0;
+        *out = fold_fbinop(kind, a, b);
+        return true;
+    default:
+        return fold_int_binop(kind, a, b, out);
     }
 }
 
@@ -930,8 +790,8 @@ static Value *emit_binop(BraunCtx *ctx, Block *b, InstKind kind, Value *lhs, Val
         rhs = new_const(ctx->f, kk, rhs->vtype);
 
     int32_t kl, kr;
-    if (binop_const(lhs, &kl) && binop_const(rhs, &kr) && can_fold_binop(kind)) {
-        int32_t result = fold_binop(kind, kl, kr);
+    int32_t result;
+    if (binop_const(lhs, &kl) && binop_const(rhs, &kr) && fold_binop(kind, kl, kr, &result)) {
         return new_const(ctx->f, result, vt);
     }
 
@@ -1060,19 +920,20 @@ static int lv_volatile(Node *n) {
     return 0;
 }
 
-static Value *emit_load(BraunCtx *ctx, Block *b, Value *ptr, int size, int offset, ValType vt) {
-    // Absorb constant ADD offset into load: LOAD(ADD(base, k), 0) → LOAD(base, k)
-    if (offset == 0 && ptr && ptr->kind == VAL_INST && ptr->def &&
+// The base to use for a load or store at ptr + *offset: a constant term of
+// an ADD moves into the access offset (LOAD(ADD(base, k), 0) → LOAD(base, k)),
+// and a fully constant address (MMIO such as *(u32*)0xff00, or a folded
+// base+offset) is put in a register, where emission expects a base.
+static Value *access_base(BraunCtx *ctx, Block *b, Value *ptr, int size, int *offset) {
+    if (*offset == 0 && ptr && ptr->kind == VAL_INST && ptr->def &&
         ptr->def->kind == IK_ADD && ptr->def->nops >= 2) {
         Value *a0 = ptr->def->ops[0];
         Value *a1 = ptr->def->ops[1];
         if (a1 && a1->kind == VAL_CONST && absorbable_offset(a1->iconst, size))
-            { ptr = a0; offset = a1->iconst; }
+            { ptr = a0; *offset = a1->iconst; }
         else if (a0 && a0->kind == VAL_CONST && absorbable_offset(a0->iconst, size))
-            { ptr = a1; offset = a0->iconst; }
+            { ptr = a1; *offset = a0->iconst; }
     }
-    // Materialize a fully-constant address (e.g. MMIO: *(u32*)0xff00, or a
-    // folded base+offset) — emission expects load bases in registers.
     if (ptr && ptr->kind == VAL_CONST) {
         Value *mat = new_value(ctx->f, VAL_INST, VT_PTR);
         Inst  *ci  = bi(ctx, b, IK_CONST, mat);
@@ -1080,6 +941,11 @@ static Value *emit_load(BraunCtx *ctx, Block *b, Value *ptr, int size, int offse
         inst_append(b, ci);
         ptr = mat;
     }
+    return ptr;
+}
+
+static Value *emit_load(BraunCtx *ctx, Block *b, Value *ptr, int size, int offset, ValType vt) {
+    ptr = access_base(ctx, b, ptr, size, &offset);
     Value *dst  = new_value(ctx->f, VAL_INST, vt);
     Inst  *inst = bi(ctx, b, IK_LOAD, dst);
     inst_add_op(inst, ptr);
@@ -1091,24 +957,7 @@ static Value *emit_load(BraunCtx *ctx, Block *b, Value *ptr, int size, int offse
 }
 
 static void emit_store(BraunCtx *ctx, Block *b, Value *ptr, Value *val, int size, int offset) {
-    // Absorb constant ADD offset into store: STORE(ADD(base, k), v, 0) → STORE(base, v, k)
-    if (offset == 0 && ptr && ptr->kind == VAL_INST && ptr->def &&
-        ptr->def->kind == IK_ADD && ptr->def->nops >= 2) {
-        Value *a0 = ptr->def->ops[0];
-        Value *a1 = ptr->def->ops[1];
-        if (a1 && a1->kind == VAL_CONST && absorbable_offset(a1->iconst, size))
-            { ptr = a0; offset = a1->iconst; }
-        else if (a0 && a0->kind == VAL_CONST && absorbable_offset(a0->iconst, size))
-            { ptr = a1; offset = a0->iconst; }
-    }
-    // Materialize a fully-constant address (see emit_load).
-    if (ptr && ptr->kind == VAL_CONST) {
-        Value *mat = new_value(ctx->f, VAL_INST, VT_PTR);
-        Inst  *ci  = bi(ctx, b, IK_CONST, mat);
-        ci->imm = ptr->iconst;
-        inst_append(b, ci);
-        ptr = mat;
-    }
+    ptr = access_base(ctx, b, ptr, size, &offset);
     if (val && val->kind == VAL_CONST) {
         ValType vt = val->vtype != VT_VOID ? val->vtype : VT_I16;
         Value *mat = new_value(ctx->f, VAL_INST, vt);
@@ -1335,16 +1184,7 @@ static CallDesc *make_calldesc(Type *fn_type) {
     if (fn_type->base == TB_POINTER) fn_type = fn_type->u.ptr.pointee;
     if (!fn_type || fn_type->base != TB_FUNCTION) return NULL;
     CallDesc *cd = arena_alloc(sizeof(CallDesc));
-    cd->return_type = fn_type->u.fn.ret;
-    int n = 0;
-    for (Param *p = fn_type->u.fn.params; p; p = p->next) n++;
-    cd->nparams     = n;
-    cd->param_types = n ? arena_alloc(n * sizeof(Type *)) : NULL;
-    int i = 0;
-    for (Param *p = fn_type->u.fn.params; p; p = p->next)
-        cd->param_types[i++] = p->type;
     cd->is_variadic = fn_type->u.fn.is_variadic;
-    cd->hidden_sret = (cd->return_type && cd->return_type->base == TB_STRUCT);
     return cd;
 }
 
@@ -1494,11 +1334,14 @@ static Value *cg_addr(BraunCtx *ctx, Block **cur, Node *n) {
             return emit_frame_addr(ctx, b, (voff >= 0) ? voff : param_home_off(ctx, sym));
         }
 
-        // Non-addr-taken param (non-variadic): IK_ADDR with sym->offset
-        // (but typically cg_addr on a non-addr-taken param should not happen)
+        // Any other param: a variadic function's params all live on the
+        // stack. A register param has no address unless scan_addr_taken saw
+        // it taken (handled above).
         if (sym->kind == SYM_PARAM) {
             int voff = vparam_off(ctx, sym);
-            return emit_frame_addr(ctx, b, (voff >= 0) ? voff : sym->offset);
+            if (voff < 0)
+                src_error(n->line, n->col, "internal: address of register parameter '%s'", sym->name);
+            return emit_frame_addr(ctx, b, voff);
         }
 
         // Local: IK_ADDR at negative bp offset
@@ -1535,7 +1378,7 @@ static Value *cg_addr(BraunCtx *ctx, Block **cur, Node *n) {
 static Value *inline_body(BraunCtx *ctx, Block **cur, InlineCandidate *ic);
 
 static Value *braun_try_inline(BraunCtx *ctx, Block **cur, Symbol *fsym,
-                               Node *args_head, ValType call_vt) {
+                               Node *args_head) {
     if (!istype_function(fsym->type)) return NULL;
 
     const char *label = sym_label(fsym);
@@ -1649,14 +1492,7 @@ static Value *cg_expr(BraunCtx *ctx, Block **cur, Node *n) {
     case ND_LITERAL: {
         if (n->u.literal.strval) {
             // String literal → gaddr "_lN" (identical literals share one label)
-            int lid = strlit_lookup(n->u.literal.strval, n->u.literal.strval_len);
-            if (lid < 0) {
-                lid = (*ctx->strlit_id)++;
-                strlit_register(n->u.literal.strval, n->u.literal.strval_len, lid);
-                strlits_push(lid, n->u.literal.strval, n->u.literal.strval_len);
-            }
-            char buf[32]; snprintf(buf, sizeof(buf), "_l%d", lid);
-            return emit_gaddr(ctx, b, arena_strdup(buf));
+            return emit_gaddr(ctx, b, (char *)strlit_label(n->u.literal.strval, n->u.literal.strval_len));
         }
         if (n->type && (n->type->base == TB_FLOAT || n->type->base == TB_DOUBLE)) {
             float fv = (float)n->u.literal.fval;
@@ -1703,7 +1539,7 @@ static Value *cg_expr(BraunCtx *ctx, Block **cur, Node *n) {
 
             if (istype_function(sym->type)) {
                 // Try inlining first
-                Value *inlined = braun_try_inline(ctx, cur, sym, args_head, call_vt);
+                Value *inlined = braun_try_inline(ctx, cur, sym, args_head);
                 if (inlined) return inlined;
                 b = *cur;
                 // Direct call
@@ -2001,24 +1837,12 @@ static Value *cg_expr(BraunCtx *ctx, Block **cur, Node *n) {
         *cur = then_blk;
         Value *then_v = cg_expr(ctx, cur, n->ch[1]);
         Block *then_exit = *cur;
-        if (!then_exit->filled) {
-            block_add_succ(then_exit, merge);
-            block_add_pred(merge, then_exit);
-            Inst *j = arena_alloc(sizeof(Inst));
-            j->kind = IK_JMP; j->target = merge; j->block = then_exit;
-            inst_append(then_exit, j); then_exit->filled = 1;
-        }
+        if (!then_exit->filled) emit_jmp(then_exit, merge);
 
         *cur = else_blk;
         Value *else_v = cg_expr(ctx, cur, n->ch[2]);
         Block *else_exit = *cur;
-        if (!else_exit->filled) {
-            block_add_succ(else_exit, merge);
-            block_add_pred(merge, else_exit);
-            Inst *j = arena_alloc(sizeof(Inst));
-            j->kind = IK_JMP; j->target = merge; j->block = else_exit;
-            inst_append(else_exit, j); else_exit->filled = 1;
-        }
+        if (!else_exit->filled) emit_jmp(else_exit, merge);
 
         seal_block(ctx, merge);
         *cur = merge;
@@ -2541,10 +2365,7 @@ static Block *cg_stmt(BraunCtx *ctx, Block *b, Node *n) {
             // back-edge target and must stay unsealed until the body has
             // wired its step_blk→cond_blk edge — the natural seal after the
             // loop body covers that.
-            Inst *j = arena_alloc(sizeof(Inst));
-            j->kind = IK_JMP; j->target = body_blk; j->block = cond_blk;
-            inst_append(cond_blk, j); cond_blk->filled = 1;
-            block_add_succ(cond_blk, body_blk); block_add_pred(body_blk, cond_blk);
+            emit_jmp(cond_blk, body_blk);
             seal_block(ctx, body_blk);
         } else {
             Value *cond = cg_expr(ctx, &cur, n->ch[1]);
@@ -2774,7 +2595,7 @@ static Block *cg_stmt(BraunCtx *ctx, Block *b, Node *n) {
 // braun_function — entry point
 // ============================================================
 
-Function *braun_function(Node *func_decl, int tu_index, int *strlit_id) {
+Function *braun_function(Node *func_decl) {
     if (!func_decl) return NULL;
 
     // Locate: func_decl is ND_DECLARATION (is_func_defn=true)
@@ -2804,27 +2625,17 @@ Function *braun_function(Node *func_decl, int tu_index, int *strlit_id) {
 
     BraunCtx ctx = {0};
     ctx.f         = f;
-    ctx.tu_index  = tu_index;
-    ctx.strlit_id = strlit_id;
     ctx.cur_file  = token_ctx.filename;
-    g_cur_strlit_id = strlit_id;
 
     // Pre-scan for address-taken locals/params
     scan_addr_taken(&ctx, body_node);
 
-    // Collect param symbols from body's scope, sorted by offset (ascending)
+    // Param symbols, in declaration order (the order the scope lists them)
     Symbol *param_syms[64]; int nparams = 0;
-    if (body_node->symtable) {
+    if (body_node->symtable)
         for (Symbol *s = body_node->symtable->symbols; s; s = s->next)
             if (s->kind == SYM_PARAM && s->ns == NS_IDENT && nparams < 64)
                 param_syms[nparams++] = s;
-        // Sort by offset ascending
-        for (int i = 0; i < nparams - 1; i++)
-            for (int j = i + 1; j < nparams; j++)
-                if (param_syms[i]->offset > param_syms[j]->offset) {
-                    Symbol *tmp = param_syms[i]; param_syms[i] = param_syms[j]; param_syms[j] = tmp;
-                }
-    }
 
     // For variadic: build vparam offset map (CPU4: 4 + idx * 4)
     if (is_variadic) {
@@ -2853,12 +2664,6 @@ Function *braun_function(Node *func_decl, int tu_index, int *strlit_id) {
         for (int i = 0; i < nparams; i++)
             if (i < NREG_PARAMS && is_addr_taken(&ctx, param_syms[i]))
                 at_params[n_at++] = param_syms[i];
-        // Sort for deterministic layout
-        for (int i = 0; i < n_at - 1; i++)
-            for (int j = i + 1; j < n_at; j++)
-                if (at_params[i]->offset > at_params[j]->offset) {
-                    Symbol *tmp = at_params[i]; at_params[i] = at_params[j]; at_params[j] = tmp;
-                }
         for (int i = 0; i < n_at; i++) {
             Symbol *ps = at_params[i];
             int psz = ps->type ? ps->type->size : 2;

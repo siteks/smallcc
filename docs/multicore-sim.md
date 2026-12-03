@@ -19,7 +19,7 @@ outputs; the whole existing test corpus passes unchanged.
 - **Scheduling: deterministic round-robin.** One tick = each live (non-halted)
   core executes one instruction, in core order. Same command line → same
   execution, always. A spinning core cannot starve the others.
-- **Timing:** `g_cycles`/the µs counter (0xFF00) count **ticks**. `-maxsteps`
+- **Timing:** `g_cycles`/the cycle counter (0xFF00) count **ticks**. `-maxsteps`
   caps ticks. Per-core executed-instruction counts are reported at exit.
   With `-cores 1`, ticks == instructions == the historical `cycles:` value.
 
@@ -30,9 +30,10 @@ outputs; the whole existing test corpus passes unchanged.
 | `0xFF24` | `CORE_ID` | RO | index of the reading core (0..N−1); 0 when `-cores` not given |
 | `0xFF28` | `NCORES` | RO | N; 1 when `-cores` not given |
 
-(Not yet in `docs/abi.md` §6 — that file had pending edits when this landed;
-fold these two rows in on the next abi.md touch. The RTL should implement
-both when multi-core hardware exists.)
+Both rows are in the `sim_c` MMIO table in [abi.md §6](abi.md#mmio). With
+`-soc` (the KU5P tile model) these two addresses are `LAUNCH_PCSP` and
+`LAUNCH_CTRL` instead and `CORE_ID` moves to `0xFF2C`; the per-target map is
+`docs/memory-map.md` in the processor monorepo.
 
 ## Output format
 

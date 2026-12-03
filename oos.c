@@ -242,10 +242,14 @@ static Block *split_one_critical_edge(Function *f, Block *pred, Block *succ) {
 // Main out-of-SSA pass
 // ============================================================
 
-void split_critical_edges(Function *f) {
-    // Split critical edges so the IR never has an edge from a multi-successor
-    // block to a multi-predecessor block.  Run once after braun_function() so
-    // OOS and any future optimisation passes never encounter critical edges.
+int split_critical_edges(Function *f) {
+    // Split every critical edge (multi-successor block to multi-predecessor
+    // block) that leads to a block with a phi: out_of_ssa puts a phi's copies
+    // at the end of the predecessor, which is only right when that edge is
+    // the predecessor's only way out. Run after braun_function(), and again
+    // just before out_of_ssa for phis that later passes created
+    // (opt_frame_promote, opt_scalar_promote). Returns the number split.
+    int nsplit = 0;
     for (int bi = 0; bi < f->nblocks; bi++) {
         Block *b = f->blocks[bi];
         if (b->npreds <= 1) continue;
@@ -257,15 +261,18 @@ void split_critical_edges(Function *f) {
 
         for (int k = 0; k < b->npreds; k++) {
             Block *pred = b->preds[k];
-            if (pred->nsuccs > 1)
+            if (pred->nsuccs > 1) {
                 (void)split_one_critical_edge(f, pred, b);
+                nsplit++;
+            }
         }
     }
+    return nsplit;
 }
 
 void out_of_ssa(Function *f) {
-    // Critical edges were already split by split_critical_edges() which runs
-    // right after braun_function().  OOS can proceed without splitting.
+    // The caller has split every critical edge into a phi block
+    // (split_critical_edges); the check below holds it to that.
 
     // For each block, collect parallel copies needed on each predecessor edge
     // For each phi in block b:
@@ -303,8 +310,12 @@ void out_of_ssa(Function *f) {
         }
 
         // Sequentialize and insert copies for each predecessor
-        for (int k = 0; k < b->npreds; k++)
+        for (int k = 0; k < b->npreds; k++) {
+            if (pred_copies[k].n > 0 && b->preds[k]->nsuccs > 1)
+                error("internal: out_of_ssa: critical edge B%d -> B%d into a phi in %s",
+                      b->preds[k]->id, b->id, f->name);
             sequentialize_copies(b->preds[k], &pred_copies[k], f);
+        }
     }
 
     // Now remove all IK_PHI instructions
@@ -315,10 +326,7 @@ void out_of_ssa(Function *f) {
             Inst *next = inst->next;
             if (inst->kind == IK_PHI) {
                 // Unlink from list
-                if (inst->prev) inst->prev->next = inst->next;
-                else            b->head = inst->next;
-                if (inst->next) inst->next->prev = inst->prev;
-                else            b->tail = inst->prev;
+                inst_unlink(b, inst);
             }
             inst = next;
         }
@@ -334,10 +342,7 @@ void out_of_ssa(Function *f) {
                 Value *dst = val_resolve(inst->dst);
                 Value *src = val_resolve(inst->ops[0]);
                 if (dst == src) {
-                    if (inst->prev) inst->prev->next = inst->next;
-                    else            b->head = inst->next;
-                    if (inst->next) inst->next->prev = inst->prev;
-                    else            b->tail = inst->prev;
+                    inst_unlink(b, inst);
                 }
             }
             inst = next;

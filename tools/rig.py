@@ -42,8 +42,9 @@ INT_MAX, float specials) so the edge cases of the semantics are reached.
   tools/rig.py --show                             # the groups and a sample program
   tools/rig.py --keep out/                        # save every program that fails
 """
-import argparse, collections, contextlib, io, os, random, subprocess, sys, tempfile
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+import argparse, collections, contextlib, io, os, random, sys, tempfile
+import harness
+from harness import ROOT
 sys.path.insert(0, ROOT)
 from isatool import model, sem, pysim
 
@@ -387,9 +388,6 @@ def _regs_in(n):
 
 
 # ---------------------------------------------------------------- running and comparing
-SIM = os.path.join(ROOT, 'sim_c')
-
-
 def mnemonic(isa, hexbytes):
     b = bytes.fromhex(hexbytes)
     i, _ = isa.decode_bytes(lambda a: b[a] if a < len(b) else 0, 0)
@@ -399,8 +397,7 @@ def mnemonic(isa, hexbytes):
 def run_sim(arch, asm, maxsteps):
     with tempfile.NamedTemporaryFile(suffix='.ret', delete=False) as t:
         ret = t.name
-    p = subprocess.run([SIM, '-arch', arch, '-maxsteps', str(maxsteps), '-retire', ret, asm],
-                       capture_output=True, text=True, errors="replace")
+    p = harness.run_sim(arch, asm, ['-retire', ret], maxsteps)
     trace = open(ret).read().splitlines(); os.unlink(ret)
     final = next((l for l in p.stdout.splitlines() if l.startswith('r0:')), '')
     return p.returncode, trace, final, p.stderr

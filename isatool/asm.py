@@ -115,13 +115,11 @@ def encode(isa, ins, operands, addr, resolve, final):
 class Assembler:
     def __init__(self, arch='cpu4'):
         self.isa = isa_for(arch)
-        self.clearmem_range = None  # (start_addr, end_addr) or None
 
     def assemble(self, code, showsymbols=False):
         self.code = code
         self.symbols = {}
         self.assembly = []
-        self.clearmem_range = None
 
         for passes in ['labels', 'assemble']:
             self.textaddr = 0
@@ -232,25 +230,6 @@ class Assembler:
                     operands = [operands[p] if p < len(operands) else '' for p in perm]
                     mnemonic = real_ins
 
-                # clearmem pseudo-instruction: clearmem start_label, end_label
-                # Zero-fills the image from start_label up to (but not including)
-                # end_label at load time. Emits no machine code.
-                if mnemonic == 'clearmem':
-                    i.length = 0
-                    i.ins = []
-                    if passes == 'assemble':
-                        if len(operands) != 2:
-                            print('clearmem requires 2 operands (start, end): %s' % i.line)
-                            sys.exit(1)
-                        if operands[0] not in self.symbols or operands[1] not in self.symbols:
-                            print('clearmem: undefined symbol in %s' % i.line)
-                            sys.exit(1)
-                        start = self.symbols[operands[0]].addr
-                        end   = self.symbols[operands[1]].addr
-                        self.clearmem_range = (start, end)
-                        self.assembly.append(i)
-                    continue
-
                 # Data/space directives
                 if mnemonic in DIRECTIVES:
                     size = DIRECTIVES[mnemonic]
@@ -321,9 +300,6 @@ class Assembler:
                     print('%-15s%4s %04x' % (k, v.section, v.addr))
 
     def makeimage(self, m):
-        if self.clearmem_range is not None:
-            start, end = self.clearmem_range
-            m.mem[start:end] = 0
         for item in self.assembly:
             if item.ins:
                 m.write(item.addr, item.ins)

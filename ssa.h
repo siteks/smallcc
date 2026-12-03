@@ -26,13 +26,11 @@ typedef enum {
 // Convert a C Type* to the corresponding ValType
 ValType type_to_valtype(Type *t);
 
-// CallDesc: ABI descriptor for call sites; attached to IK_CALL / IK_ICALL
+// CallDesc: what the back end needs to know about a call's callee type;
+// attached to IK_CALL / IK_ICALL. A variadic call passes every argument on
+// the stack.
 typedef struct {
-    Type  *return_type;     // C return type (for sret detection, widening)
-    int    nparams;
-    Type **param_types;     // array of C param types
     bool   is_variadic;
-    bool   hidden_sret;     // struct-returning: first arg is hidden sret pointer
 } CallDesc;
 
 // Instruction kinds (prefix IK_ to avoid collision with stack-IR IR_ names)
@@ -64,7 +62,6 @@ typedef enum {
     IK_FTOI,
     IK_SEXT8,
     IK_SEXT16,
-    IK_ZEXT,
     IK_TRUNC,
     // Memory
     IK_LOAD,    // dst = mem[ops[0] + imm], size bytes
@@ -216,9 +213,39 @@ static inline int get_iconst(Value *v, int *out) {
     return 0;
 }
 
+// Pure: no effect beyond defining dst, so the instruction can go when dst is
+// unused. A volatile load is an effect. Every pass that deletes, moves or
+// ignores "dead" computation asks this one predicate.
+static inline int inst_is_pure(const Inst *inst) {
+    switch (inst->kind) {
+    case IK_STORE: case IK_CALL: case IK_ICALL: case IK_BR: case IK_JMP:
+    case IK_RET: case IK_SWITCH: case IK_PUTCHAR: case IK_MEMCPY:
+        return 0;
+    case IK_LOAD:
+        return !inst->is_volatile && inst->dst != NULL;
+    default:
+        return inst->dst != NULL;
+    }
+}
+
+// May write memory: a store, a block copy or a call.
+static inline int inst_writes_memory(const Inst *inst) {
+    return inst->kind == IK_STORE || inst->kind == IK_MEMCPY ||
+           inst->kind == IK_CALL  || inst->kind == IK_ICALL;
+}
+
+// Fold kind(a, b) for the integer ALU and compare kinds into *result;
+// 0 if kind is not one of them.
+int fold_int_binop(InstKind kind, int32_t a, int32_t b, int32_t *result);
+
 // Instruction insertion
 void inst_insert_before(Inst *next, Inst *new_inst);
 void inst_insert_after(Inst *prev, Inst *new_inst);
+// Take inst out of b's list. inst keeps its own prev/next, so a loop that
+// is standing on it can still step to the next instruction.
+void inst_unlink(Block *b, Inst *inst);
+// Unlink every instruction marked is_dead.
+void unlink_dead_insts(Function *f);
 
 // ValType size in bytes
 int vtype_size(ValType vt);

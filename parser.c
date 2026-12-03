@@ -404,9 +404,7 @@ static Node *unary_expr()
     Node *node = 0;
     if (token_ctx.current->kind == TK_SIZEOF)
     {
-        token_ctx.last_line = token_ctx.current->line;
-        token_ctx.last_col  = token_ctx.current->col;
-        token_ctx.current = token_ctx.current->next;
+        next_token();
         node = new_node(ND_LITERAL, NULL, true);
         node->type = t_int;
         if (token_ctx.current->kind == TK_LPAREN && is_type_name_or_type(token_ctx.current->next))
@@ -442,9 +440,7 @@ static Node *unary_expr()
             ||  token_ctx.current->kind == TK_BANG || token_ctx.current->kind == TK_TILDE)
     {
         Token_kind k = token_ctx.current->kind;
-        token_ctx.last_line = token_ctx.current->line;
-        token_ctx.last_col  = token_ctx.current->col;
-        token_ctx.current = token_ctx.current->next;  // consume the operator token_ctx.current
+        next_token();  // consume the operator token_ctx.current
         node = new_node(ND_UNARYOP, NULL, true);
         node->op_kind = k;
         node->ch[0] = cast_expr();    // operand (C grammar: unary-op takes cast-expr)
@@ -513,6 +509,7 @@ static Node *unary_expr()
                         node->op_kind = TK_STAR;
                         node->type = elem;
                         node->ch[0] = add_node;   // operand
+                        array_depth++;     // the next subscript applies to the pointee
                         pex_node = node;   // update so a following '(' marks this node as the call site
                         break;
                     }
@@ -542,9 +539,12 @@ static Node *unary_expr()
                     // Walk type chain to current array depth
                     Type *arr_at_depth = s->type;
                     for (int _d = 0; _d < array_depth; _d++) {
-                        if (arr_at_depth->base != TB_ARRAY)
+                        if (arr_at_depth->base == TB_POINTER)       // p[i] on a pointer to an array
+                            arr_at_depth = arr_at_depth->u.ptr.pointee;
+                        else if (arr_at_depth->base == TB_ARRAY)
+                            arr_at_depth = arr_at_depth->u.arr.elem;
+                        else
                             src_error(node->line, node->col, "Too many dimensions for array type %s", fulltype_str(s->type));
-                        arr_at_depth = arr_at_depth->u.arr.elem;
                     }
                     if (arr_at_depth->base != TB_ARRAY)
                         src_error(node->line, node->col, "Too many dimensions for array type %s", fulltype_str(s->type));
@@ -591,9 +591,7 @@ static Node *unary_expr()
                     nl_append(&args, assign_expr());
                     while (token_ctx.current->kind == TK_COMMA)
                     {
-                        token_ctx.last_line = token_ctx.current->line;
-                        token_ctx.last_col  = token_ctx.current->col;
-                        token_ctx.current = token_ctx.current->next;
+                        next_token();
                         nl_append(&args, assign_expr());
                     }
                     node->ch[args_slot] = args.head;
@@ -636,9 +634,7 @@ static Node *unary_expr()
             {
                 Token_kind post_k = (token_ctx.current->kind == TK_INC) ? TK_POST_INC : TK_POST_DEC;
                 char *op = (token_ctx.current->kind == TK_INC) ? "post++" : "post--";
-                token_ctx.last_line = token_ctx.current->line;
-                token_ctx.last_col  = token_ctx.current->col;
-                token_ctx.current = token_ctx.current->next;
+                next_token();
                 Node *n = new_node(ND_UNARYOP, op, true);
                 n->op_kind = post_k;
                 n->ch[0] = node;   // operand
@@ -796,9 +792,7 @@ static Node *cond_expr()
     Node *node = logor_expr();
     if (token_ctx.current->kind != TK_QUESTION)
         return node;
-    token_ctx.last_line = token_ctx.current->line;
-    token_ctx.last_col  = token_ctx.current->col;
-    token_ctx.current = token_ctx.current->next;    // consume '?'
+    next_token();    // consume '?'
     Node *tnode = new_node(ND_TERNARY, NULL, true);
     tnode->ch[0] = node;         // cond
     tnode->ch[1] = expr();       // then_
@@ -830,9 +824,7 @@ static Node *assign_expr()
         if (token_ctx.current->kind == ca_map[i].compound) { op_tk = ca_map[i].base; break; }
     if (op_tk != TK_EMPTY)
     {
-        token_ctx.last_line = token_ctx.current->line;
-        token_ctx.last_col  = token_ctx.current->col;
-        token_ctx.current = token_ctx.current->next;        // consume compound token_ctx.current
+        next_token();        // consume compound token_ctx.current
         Node *anode = new_node(ND_COMPOUND_ASSIGN, NULL, true);
         anode->op_kind = op_tk;
         anode->ch[0] = node;          // lhs
@@ -847,9 +839,7 @@ Node *expr()
     Node *node = assign_expr();
     while (token_ctx.current->kind == TK_COMMA)
     {
-        token_ctx.last_line = token_ctx.current->line;
-        token_ctx.last_col  = token_ctx.current->col;
-        token_ctx.current = token_ctx.current->next;
+        next_token();
         Node *enode = new_node(ND_BINOP, NULL, true);
         enode->op_kind = TK_COMMA;
         enode->ch[0] = node;             // lhs
@@ -1244,14 +1234,6 @@ static Node *declaration(int depth)
             {
                 Node *node = make_decl_node(&ds, spec, decls.head);
                 add_types_and_symbols(node, ds, false, false);
-                // If the function returns a struct, shift all param offsets up by
-                // PTR_SIZE to make room for the hidden retbuf pointer at bp+FRAME_OVERHEAD.
-                if (node->type && istype_function(node->type)
-                    && node->type->u.fn.ret
-                    && node->type->u.fn.ret->base == TB_STRUCT)
-                {
-                    shift_param_offsets_for_struct_ret(type_ctx.last_symbol_table);
-                }
                 parser_ctx.current_function = node;
                 // This is the first compound statement of a
                 // function, so we need to use the scope

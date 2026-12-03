@@ -1,8 +1,7 @@
 /*
- * lower.c — Lowering pass: Node* → Sexp AST for global variables and string literals
- *
- * Walks the type-annotated Node* tree and produces a (program gvar... strlit...)
- * sexp for the data section. Function bodies are compiled directly to SSA by braun.c.
+ * lower.c — static data: the layout of every object with static storage
+ * (globals here, static locals from braun.c) and the string-literal table.
+ * Function bodies are compiled directly to SSA by braun.c.
  */
 
 #include <assert.h>
@@ -10,82 +9,83 @@
 #include <stdio.h>
 #include <string.h>
 #include "lower.h"
-#include "sx.h"
 #include "smallcc.h"
-#include "braun.h"   // strlit_lookup / strlit_register (cross-TU dedup)
 #include "const.h"
 #include "cpu4/fpu_model.h"
 
 // ============================================================
-// String literal accumulator
+// String literals
 // ============================================================
+//
+// One table for the whole compile: identical literals share a label across
+// functions and TUs. A literal's id is its index, and its label is "_l<id>".
+// Entries from g_strlit_emitted on have not been written to the data section.
 
-typedef struct { int id; const char *data; int len; } LStrLit;
-static LStrLit *g_strlits;
-static int      g_nstrlits, g_strlit_cap;
-static int      g_strlit_id;  // current strlit counter (shared with caller via pointer)
+typedef struct { const char *data; int len; } StrLit;
+static StrLit *g_strlits;
+static int     g_nstrlits, g_strlit_cap;
+static int     g_strlit_emitted;
 
-// Push a new string literal entry (caller has already incremented g_strlit_id).
-static void push_strlit(int id, const char *data, int len) {
-    if (g_nstrlits >= g_strlit_cap) {
-        int nc = g_strlit_cap ? g_strlit_cap * 2 : 16;
-        LStrLit *nb = arena_alloc(nc * sizeof(LStrLit));
-        memcpy(nb, g_strlits, g_nstrlits * sizeof(LStrLit));
-        g_strlits    = nb;
-        g_strlit_cap = nc;
-    }
-    g_strlits[g_nstrlits].id   = id;
-    g_strlits[g_nstrlits].data = data;
-    g_strlits[g_nstrlits].len  = len;
-    g_nstrlits++;
-}
-
-// Return the label "_lN" for a string literal, reusing an existing label
-// when an identical literal was already assigned (cross-TU dedup); otherwise
-// assign the next strlit ID and record the data so it can be emitted later.
-static const char *assign_strlit(const char *data, int len) {
-    int id = strlit_lookup(data, len);
-    if (id < 0) {
-        id = g_strlit_id++;
-        strlit_register(data, len, id);
-        push_strlit(id, data, len);
+const char *strlit_label(const char *data, int len) {
+    int id = 0;
+    while (id < g_nstrlits &&
+           !(g_strlits[id].len == len && memcmp(g_strlits[id].data, data, len) == 0))
+        id++;
+    if (id == g_nstrlits) {
+        if (g_nstrlits >= g_strlit_cap) {
+            int nc = g_strlit_cap ? g_strlit_cap * 2 : 16;
+            StrLit *nb = arena_alloc(nc * sizeof(StrLit));
+            memcpy(nb, g_strlits, g_nstrlits * sizeof(StrLit));
+            g_strlits    = nb;
+            g_strlit_cap = nc;
+        }
+        g_strlits[g_nstrlits].data = data;
+        g_strlits[g_nstrlits].len  = len;
+        g_nstrlits++;
     }
     char buf[32]; snprintf(buf, sizeof(buf), "_l%d", id);
     return arena_strdup(buf);
 }
+
+int  strlit_pending_first(void) { return g_strlit_emitted; }
+int  strlit_count(void)         { return g_nstrlits; }
+void strlit_get(int id, const char **data, int *len) {
+    *data = g_strlits[id].data;
+    *len  = g_strlits[id].len;
+}
+void strlit_mark_emitted(void)  { g_strlit_emitted = g_nstrlits; }
 
 // ============================================================
 // Static data layout
 // ============================================================
 //
 // One walk, driven by the object's Type (array elements, struct fields, the
-// first member of a union), lays out every static initialiser: globals here
-// and static locals from braun.c. Values come from const_eval; anything it
-// cannot evaluate is a compile error, never a zero (docs/issues/0004).
-//
-// The result is the data-section form emit.c and irsim.c consume:
-//   (gvar label size)             zero-filled
-//   (gvar label size v)           scalar integer / float bits
-//   (gvar label size (strref L))  scalar pointer
-//   (gvar label size (gfields item...))  with items (sz v), (0 n) padding,
-//                                  (strref L) a pointer-sized address
+// first member of a union), lays out every static initialiser. Values come
+// from const_eval; anything it cannot evaluate is a compile error, never a
+// zero (docs/issues/0004).
 
 typedef struct {
-    Sx     *head;
-    Sx    **tail;
-    int     off;          // bytes laid out so far
-    StrlitFn strlit;
+    StaticObj *obj;
+    int        cap;
+    int        off;          // bytes laid out so far
 } Layout;
 
-static void lay_item(Layout *L, int off, Sx *item, int size) {
-    if (off > L->off) {
-        *L->tail = sx_cons(sx_list(2, sx_int(0), sx_int(off - L->off)), NULL);
-        L->tail = &(*L->tail)->cdr;
+static void push_item(Layout *L, int size, int val, const char *label) {
+    StaticObj *o = L->obj;
+    if (o->nitems >= L->cap) {
+        int nc = L->cap ? L->cap * 2 : 8;
+        StaticItem *nb = arena_alloc(nc * sizeof(StaticItem));
+        memcpy(nb, o->items, o->nitems * sizeof(StaticItem));
+        o->items = nb;
+        L->cap   = nc;
     }
-    if (item) {
-        *L->tail = sx_cons(item, NULL);
-        L->tail = &(*L->tail)->cdr;
-    }
+    o->items[o->nitems++] = (StaticItem){ size, val, label };
+}
+
+// Place one item at `off`, padding the gap since the last one.
+static void lay_item(Layout *L, int off, int size, int val, const char *label) {
+    if (off > L->off) push_item(L, 0, off - L->off, NULL);
+    push_item(L, size, val, label);
     L->off = off + size;
 }
 
@@ -119,7 +119,7 @@ static void lay_scalar(Layout *L, Type *t, int off, Node *e) {
         if (!e) return;
     }
     CVal v;
-    if (!const_eval(e, &v, L->strlit))
+    if (!const_eval(e, &v, strlit_label))
         src_error(e->line, e->col, "initialiser is not a constant expression");
     int size = t->size;
     bool fp = (t->base == TB_FLOAT || t->base == TB_DOUBLE);
@@ -128,7 +128,7 @@ static void lay_scalar(Layout *L, Type *t, int off, Node *e) {
             src_error(e->line, e->col, "an address does not fit a %d-byte initialiser", size);
         if (v.i != 0)
             src_error(e->line, e->col, "address-plus-offset initialisers are not supported");
-        lay_item(L, off, sx_list(2, sx_sym("strref"), sx_str(v.label)), PTR_SIZE);
+        lay_item(L, off, PTR_SIZE, 0, v.label);
         return;
     }
     uint32_t bits;
@@ -143,7 +143,7 @@ static void lay_scalar(Layout *L, Type *t, int off, Node *e) {
     int32_t val = (int32_t)bits;
     if (size == 1) val = (int8_t)val;                    // the directive masks; keep the
     else if (size == 2) val = (int16_t)val;              // printed value in range
-    lay_item(L, off, sx_list(2, sx_int(size), sx_int(val)), size);
+    lay_item(L, off, size, val, NULL);
 }
 
 static void lay_object(Layout *L, Type *t, int off, Node *init);
@@ -179,7 +179,7 @@ static void lay_object(Layout *L, Type *t, int off, Node *init) {
         if (n > t->size) n = t->size;                    // char c[3] = "abc": no NUL
         for (int j = 0; j < n; j++) {
             int b = j < s->u.literal.strval_len ? (unsigned char)s->u.literal.strval[j] : 0;
-            lay_item(L, off + j, sx_list(2, sx_int(1), sx_int(b)), 1);
+            lay_item(L, off + j, 1, b, NULL);
         }
         return;
     }
@@ -195,55 +195,30 @@ static void lay_object(Layout *L, Type *t, int off, Node *init) {
     lay_scalar(L, t, off, init);
 }
 
-Sx *lower_static_data(const char *label, Type *ty, Node *init, StrlitFn strlit) {
-    int size = ty ? ty->size : INT_SIZE;
-    Sx *gv = sx_list(3, sx_sym("gvar"), sx_str(label), sx_int(size));
-    if (!init) return gv;                                // zero-filled
+StaticObj *lower_static_data(const char *label, Type *ty, Node *init) {
+    StaticObj *o = arena_alloc(sizeof(StaticObj));
+    o->label = label;
+    o->size  = ty ? ty->size : INT_SIZE;
+    o->bss   = true;
+    if (!init) return o;                                 // zero-filled
 
-    Layout L = { NULL, NULL, 0, strlit };
-    L.head = sx_list(1, sx_sym("gfields"));
-    L.tail = &L.head->cdr;
+    Layout L = { o, 0, 0 };
     lay_object(&L, ty, 0, init);
-
-    Sx *val = L.head;
-    // A scalar is one item at offset 0: keep the plain forms (and the BSS
-    // test on a zero value) that emit.c and irsim.c use for scalars.
-    Sx *first = L.head->cdr ? L.head->cdr->car : NULL;
-    if (!is_aggregate(ty) && first && !L.head->cdr->cdr) {
-        if (first->car->kind == SX_INT && first->car->i == size) val = first->cdr->car;
-        else if (first->car->kind == SX_SYM) val = first;          // (strref L)
-    } else if (L.off < size) {
-        lay_item(&L, size, NULL, 0);                     // tail padding
-    }
-    Sx **tail = &gv->cdr->cdr->cdr;
-    *tail = sx_cons(val, NULL);
-    return gv;
-}
-
-static const char *lower_strlit(const char *data, int len) { return assign_strlit(data, len); }
-
-static Sx *lower_global(Node *decl, Symbol *sym) {
-    Node *init = NULL;
-    for (Node *d = decl->ch[1]; d; d = d->next) {
-        if (d->kind == ND_DECLARATOR && d->symbol == sym && d->ch[1]) {
-            init = d->ch[1]; break;
-        }
-    }
-    return lower_static_data(sym_label(sym), sym->type, init, lower_strlit);
+    // A scalar initialised to integer zero still goes to BSS; an aggregate
+    // with an initialiser never does, even when every byte is zero. (Bytes
+    // after the last item are zero; emission pads them.)
+    o->bss = !is_aggregate(ty) && o->nitems == 1 && !o->items[0].label &&
+             o->items[0].size == o->size && o->items[0].val == 0;
+    return o;
 }
 
 // ============================================================
-// lower_globals — entry point
+// lower_globals — the globals of one TU, in declaration order
 // ============================================================
 
-Sx *lower_globals(Node *root, int *strlit_id) {
+StaticObj *lower_globals(Node *root) {
     if (!root) return NULL;
-
-    g_strlit_id = *strlit_id;
-    g_nstrlits  = 0;
-
-    Sx *program = sx_list(1, sx_sym("program"));
-    Sx **tail   = &program->cdr;
+    StaticObj *head = NULL, **tail = &head;
 
     Node *decls = (root->kind == ND_PROGRAM) ? root->ch[0] : root;
     for (Node *d = decls; d; d = d->next) {
@@ -258,27 +233,15 @@ Sx *lower_globals(Node *root, int *strlit_id) {
             if (sym->kind == SYM_EXTERN || sym->kind == SYM_ENUM_CONST) continue;
             if (istype_function(sym->type)) continue;
 
-            Sx *gv = lower_global(d, sym);
-            *tail = sx_cons(gv, NULL); tail = &(*tail)->cdr;
+            // The declarator that initialises sym (a tentative definition may
+            // be followed by an initialised one in the same declaration).
+            Node *init = NULL;
+            for (Node *i = d->ch[1]; i; i = i->next)
+                if (i->kind == ND_DECLARATOR && i->symbol == sym && i->ch[1]) { init = i->ch[1]; break; }
+
+            *tail = lower_static_data(sym_label(sym), sym->type, init);
+            tail  = &(*tail)->next;
         }
     }
-
-    // Append string literals collected during global lowering
-    for (int i = 0; i < g_nstrlits; i++) {
-        char buf[32]; snprintf(buf, sizeof(buf), "_l%d", g_strlits[i].id);
-        Sx *sl = sx_list(2, sx_sym("strlit"), sx_str(arena_strdup(buf)));
-        Sx **stail = &sl->cdr->cdr;
-        const char *bytes = g_strlits[i].data;
-        int len = g_strlits[i].len;
-        for (int j = 0; j <= len; j++) {
-            *stail = sx_cons(sx_int(j < len ? (unsigned char)bytes[j] : 0), NULL);
-            stail = &(*stail)->cdr;
-        }
-        *tail = sx_cons(sl, NULL); tail = &(*tail)->cdr;
-    }
-
-    // Write back final strlit counter so braun.c continues from here
-    *strlit_id = g_strlit_id;
-
-    return program;
+    return head;
 }

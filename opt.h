@@ -23,15 +23,20 @@
 #define OPT_UNROLL         (1u << 8)   // R2J: MVE self-loop unrolling
 
 // Legalization passes E-F (legalize.c)
-// Note: Passes C (NEG/NOT lowering) and D (ZEXT/TRUNC lowering) are correctness
+// Note: Passes C (NEG/NOT lowering) and D (TRUNC lowering) are correctness
 // requirements and always run — emit.c has no fallback for un-lowered instructions.
 #define OPT_LEG_E          (1u << 9)   // AND-chain constant folding
 #define OPT_LEG_F          (1u << 10)  // materialize large VAL_CONST operands
 #define OPT_LEG_G          (1u << 11)  // frame-slot IK_ADDR + load/store → bp-relative F2 form
 #define OPT_LEG_H          (1u << 12)  // frame-slot store→load forwarding + dead private stores
 
+// SSA-form passes with no finer switch (opt.c)
+#define OPT_SCALAR         (1u << 13)  // frame promotion, known bits, sign-extension idiom,
+                                       // bitwise distribution, range checks, wrap narrowing
+#define OPT_LOOP           (1u << 14)  // scalar promotion, address IVs, strength reduction, down-counting
+
 // Presets
-#define OPT_ALL            0x1FFFu     // all 13 bits
+#define OPT_ALL            0x7FFFu     // all 15 bits
 #define OPT_NONE           0u
 #define OPT_SAFE           (OPT_FOLD_BR | OPT_DEAD_BLOCKS | OPT_COPY_PROP)
 
@@ -49,7 +54,6 @@ extern int opt_stat_dead_blk;     // blocks removed in opt_remove_dead_blocks
 extern int opt_stat_copy_alias;   // alias sets in opt_copy_prop
 extern int opt_stat_cse_alias;    // alias sets in gvn_walk (opt_cse/opt_pre_oos_cse)
 extern int opt_stat_kb_change;    // rewrites in opt_known_bits
-extern int opt_stat_downcount;    // loops converted by opt_downcount
 extern int opt_stat_bd_change;    // rewrites in opt_bitwise_dist
 
 // ============================================================
@@ -77,7 +81,7 @@ void opt_redundant_bool(Function *f);
 // R2H: Narrow AND(LOAD(addr, sz), mask) → LOAD(addr, smaller_sz) when possible.
 void opt_narrow_loads(Function *f);
 
-// R2K: Known-bits simplification: eliminate redundant AND/TRUNC/ZEXT using
+// R2K: Known-bits simplification: eliminate redundant AND/TRUNC using
 // forward known-bits analysis + unwrap_for_mask.
 void opt_known_bits(Function *f);
 void opt_sext_idiom(Function *f);   // x | (x & 2^k ? -2^(k+1) : 0) and its if-form -> sign extension

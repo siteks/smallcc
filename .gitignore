@@ -1,7 +1,5 @@
 # Build outputs
-mycc
 sim_c
-mycc_*
 *.o
 a.out
 *.dSYM/
@@ -31,9 +29,6 @@ __pycache__/
 
 # Compiler/simulator binaries and profiling output
 smallcc
-smallcc_asan
-cm_results*.txt
-git_log.txt
 rig_failures/
 fuzz_failures/
 

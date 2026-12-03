@@ -489,152 +489,62 @@ static long long pp_eval_unary(void)
     return pp_eval_primary();
 }
 
-static long long pp_eval_mul(void)
+/* Binary operators, longest spelling first so that "<=" and "<<" are tried
+   before "<". A higher level binds tighter; all are left-associative. */
+static const struct { const char *op; int level; } pp_binops[] = {
+    {"||", 1}, {"&&", 2}, {"==", 6}, {"!=", 6}, {"<=", 7}, {">=", 7},
+    {"<<", 8}, {">>", 8},
+    {"|", 3}, {"^", 4}, {"&", 5}, {"<", 7}, {">", 7},
+    {"+", 9}, {"-", 9}, {"*", 10}, {"/", 10}, {"%", 10},
+};
+
+static long long pp_apply(const char *op, long long v, long long r)
+{
+    switch (op[0])
+    {
+    case '|': return op[1] ? (v || r) : (v | r);
+    case '&': return op[1] ? (v && r) : (v & r);
+    case '^': return v ^ r;
+    case '=': return v == r;
+    case '!': return v != r;
+    case '<': return op[1] == '=' ? v <= r : op[1] ? v << r : v < r;
+    case '>': return op[1] == '=' ? v >= r : op[1] ? v >> r : v > r;
+    case '+': return v + r;
+    case '-': return v - r;
+    case '*': return v * r;
+    case '/': return r ? v / r : 0;
+    default:  return r ? v % r : 0;     /* '%' */
+    }
+}
+
+/* Precedence climbing: a unary operand, then every operator of at least
+   min_level, each taking a right operand of the next level up. */
+static long long pp_eval_binary(int min_level)
 {
     long long v = pp_eval_unary();
     for (;;)
     {
         eval_skip_ws();
-        if (*eval_p == '*') { eval_p++; v *= pp_eval_unary(); }
-        else if (*eval_p == '/' && *(eval_p+1) != '/') {
-            eval_p++;
-            long long r = pp_eval_unary();
-            v = r ? v / r : 0;
-        }
-        else if (*eval_p == '%') {
-            eval_p++;
-            long long r = pp_eval_unary();
-            v = r ? v % r : 0;
-        }
-        else break;
-    }
-    return v;
-}
-
-static long long pp_eval_add(void)
-{
-    long long v = pp_eval_mul();
-    for (;;)
-    {
-        eval_skip_ws();
-        if      (*eval_p == '+') { eval_p++; v += pp_eval_mul(); }
-        else if (*eval_p == '-') { eval_p++; v -= pp_eval_mul(); }
-        else break;
-    }
-    return v;
-}
-
-static long long pp_eval_shift(void)
-{
-    long long v = pp_eval_add();
-    for (;;)
-    {
-        eval_skip_ws();
-        if      (eval_p[0]=='<' && eval_p[1]=='<') { eval_p+=2; v <<= pp_eval_add(); }
-        else if (eval_p[0]=='>' && eval_p[1]=='>') { eval_p+=2; v >>= pp_eval_add(); }
-        else break;
-    }
-    return v;
-}
-
-static long long pp_eval_relat(void)
-{
-    long long v = pp_eval_shift();
-    for (;;)
-    {
-        eval_skip_ws();
-        if      (eval_p[0]=='<' && eval_p[1]=='=') { eval_p+=2; v = v <= pp_eval_shift(); }
-        else if (eval_p[0]=='>' && eval_p[1]=='=') { eval_p+=2; v = v >= pp_eval_shift(); }
-        else if (*eval_p=='<' && eval_p[1]!='<')   { eval_p++;  v = v <  pp_eval_shift(); }
-        else if (*eval_p=='>' && eval_p[1]!='>')   { eval_p++;  v = v >  pp_eval_shift(); }
-        else break;
-    }
-    return v;
-}
-
-static long long pp_eval_equal(void)
-{
-    long long v = pp_eval_relat();
-    for (;;)
-    {
-        eval_skip_ws();
-        if      (eval_p[0]=='=' && eval_p[1]=='=') { eval_p+=2; v = v == pp_eval_relat(); }
-        else if (eval_p[0]=='!' && eval_p[1]=='=') { eval_p+=2; v = v != pp_eval_relat(); }
-        else break;
-    }
-    return v;
-}
-
-static long long pp_eval_bitand(void)
-{
-    long long v = pp_eval_equal();
-    eval_skip_ws();
-    while (*eval_p == '&' && eval_p[1] != '&')
-    {
-        eval_p++;
-        v &= pp_eval_equal();
-        eval_skip_ws();
-    }
-    return v;
-}
-
-static long long pp_eval_bitxor(void)
-{
-    long long v = pp_eval_bitand();
-    eval_skip_ws();
-    while (*eval_p == '^')
-    {
-        eval_p++;
-        v ^= pp_eval_bitand();
-        eval_skip_ws();
-    }
-    return v;
-}
-
-static long long pp_eval_bitor(void)
-{
-    long long v = pp_eval_bitxor();
-    eval_skip_ws();
-    while (*eval_p == '|' && eval_p[1] != '|')
-    {
-        eval_p++;
-        v |= pp_eval_bitxor();
-        eval_skip_ws();
-    }
-    return v;
-}
-
-static long long pp_eval_logand(void)
-{
-    long long v = pp_eval_bitor();
-    eval_skip_ws();
-    while (eval_p[0] == '&' && eval_p[1] == '&')
-    {
-        eval_p += 2;
-        long long r = pp_eval_bitor();
-        v = v && r;
-        eval_skip_ws();
-    }
-    return v;
-}
-
-static long long pp_eval_logor(void)
-{
-    long long v = pp_eval_logand();
-    eval_skip_ws();
-    while (eval_p[0] == '|' && eval_p[1] == '|')
-    {
-        eval_p += 2;
-        long long r = pp_eval_logand();
-        v = v || r;
-        eval_skip_ws();
+        const char *op = NULL;
+        int level = 0;
+        for (size_t i = 0; i < sizeof pp_binops / sizeof pp_binops[0]; i++)
+            if (strncmp(eval_p, pp_binops[i].op, strlen(pp_binops[i].op)) == 0)
+            {
+                op = pp_binops[i].op;
+                level = pp_binops[i].level;
+                break;
+            }
+        if (!op || level < min_level) break;
+        if (op[0] == '/' && eval_p[1] == '/') break;     /* a // comment ends the expression */
+        eval_p += strlen(op);
+        v = pp_apply(op, v, pp_eval_binary(level + 1));
     }
     return v;
 }
 
 static long long pp_eval_expr(void)
 {
-    return pp_eval_logor();
+    return pp_eval_binary(1);
 }
 
 /* Replace defined(NAME) / defined NAME with "1" or "0" before macro expansion.
@@ -700,7 +610,7 @@ static long long pp_eval_if_expr(const char *text)
     char *expanded = pp_expand(presubst);
     char *stripped = pp_strip_block_comments(expanded);
     eval_p = stripped;
-    return pp_eval_logor();
+    return pp_eval_expr();
 }
 
 /* ------------------------------------------------------------------ */

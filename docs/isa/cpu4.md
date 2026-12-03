@@ -73,9 +73,9 @@ In this order, one commit here, then one downstream (see `coordination.md`):
 
 **Calling convention:** r0–r3 are caller-saved (a call may clobber them). r4–r7 are
 callee-saved — any function that uses them must save them on entry and restore them before
-returning. r0 holds the return value. The compiler enforces this via `insert_callee_saves`
-in `alloc.c`, which inserts prologue stores and epilogue loads for r4–r7 when they are
-assigned by the register allocator.
+returning. r0 holds the return value. The compiler enforces this in `emit.c`:
+`emit_prologue` stores the r4–r7 that the register allocator assigned right after `enter`,
+and the matching loads are emitted before each `ret`.
 
 **Alignment Requirements:** `sp` and `bp` must be 32-bit aligned at all times. Any
 misaligned access (16-bit or 32-bit load/store to an odd address, or 32-bit access to an
@@ -565,15 +565,10 @@ short-range branches, use `beqz`/`bnez` (F3d) which are PC-relative with a 10-bi
 
 ## Stack Frame Layout
 
-```
-bp+4+2*(n-1)   param n   (last parameter)
-    ...
-bp+4           param 0   (first parameter)
-bp+0           saved (lr<<16 | bp)   ← enter sets bp here
-bp-2           local 0
-bp-4           local 1
-    ...
-```
+The frame diagram (stack arguments in 4-byte slots from `bp+4`, the saved word at
+`bp+0`, locals and spills below it, then the callee-saved registers) is in
+[abi.md §3](../abi.md#3-stack-and-frame-layout); it is an ABI matter. The ISA
+facts are the two instructions that build and release a frame:
 
 `enter N` executes: `mem32[sp-4] = (lr << 16) | bp; bp = sp-4; sp -= N + 4`.
 `ret` executes: `sp = bp; tmp = mem32[sp]; bp = tmp & 0xffff; pc = tmp >> 16; sp += 4`.
@@ -586,15 +581,11 @@ saves; `ret` loads and unpacks.
 
 ## Memory Map
 
-The top 256 bytes are MMIO.
-
-| Address | Size | Register | Access |
-|---|---|---|---|
-| `0xFF00` | 4 B | Microsecond counter (32-bit, wraps at 2³²−1) | RO |
-| `0xFF04–0xFFFF` | — | Reserved | — |
-
-The microsecond counter increments once per microsecond of wall-clock time
-(wraps every ~71.6 minutes).
+The top 256 bytes of the 64 KB space (`0xFF00`–`0xFFFF`) are MMIO; they are
+devices, not part of the instruction set. The registers `sim_c` models
+(the 32-bit instruction counter at `0xFF00`, the display, core-id and SDRAM
+keyhole registers) are listed in [abi.md §6](../abi.md#mmio), and the table of
+record per hardware target is `docs/memory-map.md` in the processor monorepo.
 
 ---
 
@@ -622,22 +613,27 @@ Comments start with `;`.
 
 ## Typical Assembly Output
 
-```asm
-.text=0
-    immw    r0, 0xf000  ; load stack address (F3e)
-    ssp     r0          ; set stack pointer (F1b)
-    jl      main        ; call main (F3a)
-    halt
+`smallcc -arch cpu4` output for a function with one local that must live in
+memory (the crt0 preamble and the data labels are omitted):
 
-main:
-    enter   4           ; save (lr<<16|bp); allocate 4 bytes for locals
-    sw      r0, -1      ; a = param r0 (F2, imm7=-1, scaled×2 = bp-2)
-    lw      r0, -1      ; load a (F2)
-    immw    r1, 0x000a  ; r1 = 10 (F3e)
-    add     r0, r0, r1  ; a + 10 (F1a)
+```c
+int scale(int x, int k)
+{
+    volatile int t = x * k;
+    return t + 10;
+}
+```
+
+```asm
+scale:
+    enter 4             ; save (lr<<16)|bp; 4 bytes of locals
+    or r0, r1, r1       ; mov r0, r1: x arrives in r1, k in r2
+    mul r0, r0, r2      ; x * k (F1a)
+    sl r0, -1           ; t = ...  (F2: imm7 = -1, scaled x4 = bp-4)
+    ll r0, -1           ; load t (F2)
+    addi r0, 10         ; t + 10 (F2)
     ret
 ```
 
-**Key idiom — local variable access:** The CPU3 `lea -4; lw` pair (4 bytes, 2 instructions)
-collapses to `lw r0, -1` (2 bytes, 1 instruction) on CPU4, the single most impactful
-encoding improvement over the stack machine.
+**Key idiom — local variable access:** a frame slot is read or written by one
+2-byte F2 instruction (`ll r0, -1`), with no separate address computation.

@@ -9,7 +9,6 @@ unsigned opt_flags = OPT_ALL;
 
 // Phase 1 measurement counters (see opt.h)
 int opt_stat_fold_br    = 0;
-int opt_stat_downcount  = 0;
 int opt_stat_dead_blk   = 0;
 int opt_stat_copy_alias = 0;
 int opt_stat_cse_alias  = 0;
@@ -249,7 +248,9 @@ static int count_loop_liveins(Function *f, const LoopInfo *L, int *live_ids,
 // Remove the CFG edge pred→succ, dropping succ's positionally-paired phi
 // operand along with the pred entry. Phi operands are paired with the pred
 // list by index; removing one without the other mis-pairs every phi in succ
-// (the NanoJPEG njDecodeSOF failure mode — see opt_remove_dead_blocks).
+// and out-of-SSA then copies the wrong value at the surviving predecessor
+// (seen in NanoJPEG's njDecodeSOF: a dead `goto throw` left phi(0, v) paired
+// with the live predecessor, which then got `v = copy 0`).
 static void remove_edge_paired(Block *pred, Block *succ) {
     int idx = -1;
     for (int i = 0; i < succ->npreds; i++)
@@ -450,7 +451,7 @@ static int is_cse_pure(InstKind k) {
     case IK_FADD: case IK_FSUB: case IK_FMUL: case IK_FDIV:
     case IK_FLT:  case IK_FLE:  case IK_FEQ:  case IK_FNE:
     case IK_ITOF: case IK_FTOI: case IK_FRECIP: case IK_FRSQRT:
-    case IK_SEXT8: case IK_SEXT16: case IK_ZEXT: case IK_TRUNC:
+    case IK_SEXT8: case IK_SEXT16: case IK_TRUNC:
     case IK_GADDR: case IK_CONST:
         return 1;
     default:
@@ -487,7 +488,7 @@ static int cse_opseq(Value *va, Value *vb) {
 
 static int cse_equiv(Inst *a, Inst *b) {
     if (a->kind != b->kind || a->nops != b->nops || a->imm != b->imm) return 0;
-    // Result type must match: IK_TRUNC/IK_ZEXT/IK_SEXT8/IK_SEXT16 to different
+    // Result type must match: IK_TRUNC/IK_SEXT8/IK_SEXT16 to different
     // widths have the same kind+operands but differ in what bits they produce.
     if (a->dst->vtype != b->dst->vtype) return 0;
     for (int j = 0; j < a->nops; j++)
@@ -802,34 +803,6 @@ void opt_narrow_loads(Function *f) {
         }
     }
 
-    // Also: IK_ZEXT(load_signed) at the load's own width is equivalent to
-    // reloading as unsigned — the sign extension is masked off.  Retype the
-    // load and collapse the ZEXT to a copy so emission uses the zero-extending
-    // load variant (llb/llw) and skips the zxb/zxw entirely.
-    for (int bi = 0; bi < f->nblocks; bi++) {
-        Block *b = f->blocks[bi];
-        for (Inst *inst = b->head; inst; inst = inst->next) {
-            if (inst->is_dead || !inst->dst || inst->nops < 1) continue;
-            if (inst->kind != IK_ZEXT) continue;
-            Value *src = val_resolve(inst->ops[0]);
-            if (!src || src->kind != VAL_INST || !src->def) continue;
-            if (src->def->kind != IK_LOAD) continue;
-            if (src->use_count != 1) continue;
-            int lsz = src->def->size;
-            int src_signed = (src->vtype == VT_I8 || src->vtype == VT_I16 || src->vtype == VT_I32);
-            if (!src_signed) continue;
-            if (lsz == 1) {
-                src->vtype = VT_U8;
-                inst->kind = IK_COPY;
-                changed = 1;
-            } else if (lsz == 2) {
-                src->vtype = VT_U16;
-                inst->kind = IK_COPY;
-                changed = 1;
-            }
-        }
-    }
-
     if (!changed) return;
 
     // Recount use_count
@@ -937,7 +910,7 @@ static void compute_known_bits(Function *f) {
                 // (bit 15 for i16, bit 31 for i32), so we can't determine
                 // the fill bits.  Leave result unknown.
                 break;
-            case IK_TRUNC: case IK_ZEXT:
+            case IK_TRUNC:
                 if (inst->nops >= 1) {
                     KnownBits a = kb_get(inst->ops[0]);
                     uint32_t mask = kb_trunc_mask(inst->dst->vtype);
@@ -996,7 +969,7 @@ static void compute_known_bits(Function *f) {
 // ── Unwrap for mask ─────────────────────────────────────────────────────
 //
 // Given a value v and a bitmask, walk backwards through operations that
-// only affect bits outside the mask (COPY, TRUNC, ZEXT, AND with wider
+// only affect bits outside the mask (COPY, TRUNC, AND with wider
 // mask).  Returns the "unwrapped" source — the deepest value whose bits
 // within `mask` are identical to v's.
 //
@@ -1023,8 +996,8 @@ static Value *unwrap_for_mask(Value *v, uint32_t mask) {
                 break;
             v = d->ops[0]; continue;
         }
-        if (d->kind == IK_TRUNC || d->kind == IK_ZEXT) {
-            // TRUNC/ZEXT clears bits above its width; if mask doesn't
+        if (d->kind == IK_TRUNC) {
+            // TRUNC clears bits above its width; if mask doesn't
             // touch those bits, the operation is invisible.
             uint32_t width_mask = kb_trunc_mask(d->dst->vtype);
             if ((mask & ~width_mask) == 0) { v = d->ops[0]; continue; }
@@ -1249,8 +1222,8 @@ void opt_sext_idiom(Function *f) {
 //
 // Uses computed known bits to eliminate redundant operations:
 //   - AND(x, mask) where all bits outside mask are already known zero → x
-//   - TRUNC/ZEXT(x) where high bits are already known zero → x
-//   - AND(x, mask) with TRUNC/ZEXT/AND chain → AND(unwrapped_x, mask)
+//   - TRUNC(x) where high bits are already known zero → x
+//   - AND(x, mask) with TRUNC/AND chain → AND(unwrapped_x, mask)
 
 void opt_known_bits(Function *f) {
     compute_known_bits(f);
@@ -1359,7 +1332,7 @@ void opt_known_bits(Function *f) {
                     continue;
                 }
 
-                // Try to unwrap the source through TRUNC/ZEXT/AND/COPY
+                // Try to unwrap the source through TRUNC/AND/COPY
                 Value *unwrapped = unwrap_for_mask(src, mask);
                 if (unwrapped != src) {
                     if (v1->kind == VAL_CONST) inst->ops[0] = unwrapped;
@@ -1369,14 +1342,13 @@ void opt_known_bits(Function *f) {
                 }
             }
 
-            // TRUNC/ZEXT(x) where every bit the operation would clear is
+            // TRUNC(x) where every bit the operation would clear is
             // already known zero is a no-op. Aliasing across vtypes is safe
             // when the value is boolean (same rationale as the EQ/NE clause
             // below: {0,1} is identical under sign- and zero-extension) or
             // when the vtypes match. Typical source: (ee_u8)bool_expr — the
             // cast of an inlined predicate's result (CoreMark ee_isdigit).
-            if ((inst->kind == IK_TRUNC || inst->kind == IK_ZEXT) &&
-                inst->nops >= 1) {
+            if (inst->kind == IK_TRUNC && inst->nops >= 1) {
                 Value *src = val_resolve(inst->ops[0]);
                 uint32_t wmask = kb_trunc_mask(inst->dst->vtype);
                 KnownBits kb = kb_get(src);
@@ -1442,7 +1414,7 @@ void opt_known_bits(Function *f) {
                 }
             }
 
-            // Note: TRUNC/ZEXT elimination is intentionally omitted.
+            // Note: TRUNC elimination is intentionally omitted.
             // Aliasing across vtypes loses signedness that downstream
             // widening depends on.  The important case — TRUNC under AND —
             // is handled by unwrap_for_mask above.
@@ -1467,22 +1439,13 @@ static int chase_const(Value *v, int *out);   // defined with opt_downcount belo
 // region from the late load to the early one is bounded and must be
 // entirely clobber-free and closed (every path bottoms out at the early
 // load's block); re-reaching the late load's own block (a loop) bails; and
-// constant addresses are skipped — `volatile` is parsed but not enforced,
-// and folding repeated MMIO reads (cycle counter, device registers) would
-// change device semantics.
-
-static int lc_clobbers(Inst *inst) {
-    switch (inst->kind) {
-    case IK_STORE: case IK_CALL: case IK_ICALL: case IK_MEMCPY:
-        return 1;
-    default:
-        return 0;
-    }
-}
+// constant addresses are skipped, so repeated MMIO reads through a plain
+// (non-volatile) constant pointer (cycle counter, device registers) are not
+// folded either. Volatile loads are never candidates.
 
 static int lc_block_clobber_free(Block *b) {
     for (Inst *inst = b->head; inst; inst = inst->next)
-        if (!inst->is_dead && lc_clobbers(inst)) return 0;
+        if (!inst->is_dead && inst_writes_memory(inst)) return 0;
     return 1;
 }
 
@@ -1505,7 +1468,7 @@ void opt_load_cse(Function *f) {
             int blocked = 0;
             for (Inst *p = l2->prev; p; p = p->prev) {
                 if (p->is_dead) continue;
-                if (lc_clobbers(p)) { blocked = 1; break; }
+                if (inst_writes_memory(p)) { blocked = 1; break; }
                 if (p->kind == IK_LOAD && p->nops >= 1 && p->dst &&
                     p->ops[0] && val_resolve(p->ops[0]) == base &&
                     p->imm == l2->imm && p->size == l2->size && !p->is_volatile &&
@@ -1520,7 +1483,7 @@ void opt_load_cse(Function *f) {
                     Inst *cand = NULL;
                     for (Inst *p = d->tail; p; p = p->prev) {
                         if (p->is_dead) continue;
-                        if (lc_clobbers(p)) break;
+                        if (inst_writes_memory(p)) break;
                         if (p->kind == IK_LOAD && p->nops >= 1 && p->dst &&
                             p->ops[0] && val_resolve(p->ops[0]) == base &&
                             p->imm == l2->imm && p->size == l2->size && !p->is_volatile &&
@@ -1563,7 +1526,6 @@ void opt_load_cse(Function *f) {
                 l2->dst->alias = l1->dst;
                 l2->is_dead = 1;
                 changed = 1;
-                opt_stat_kb_change++;
             }
         }
     }
@@ -1637,7 +1599,6 @@ void opt_range_check(Function *f) {
                 inst->ops[1] = new_const(f, bnd - a, x1->vtype);
                 sub_v->use_count++;
                 changed = 1;
-                opt_stat_kb_change++;
                 break;
             }
         }
@@ -1724,7 +1685,7 @@ void opt_narrow_wrap_range(Function *f) {
 // ── R2L: Bitwise distribution ────────────────────────────────────────────
 //
 // OP(AND(a, c), AND(b, c)) → AND(OP(a, b), c)  where OP ∈ {XOR, OR, AND}.
-// Uses unwrap_for_mask to see through TRUNC/ZEXT/COPY chains on the inner
+// Uses unwrap_for_mask to see through TRUNC/COPY chains on the inner
 // AND operands, so (data & 1) ^ ((unsigned char)crc & 1) becomes
 // (data ^ crc) & 1 — the cast is irrelevant because mask 1 is narrower
 // than the truncation width.
@@ -2107,9 +2068,7 @@ void opt_licm(Function *f) {
             Block *b = f->blocks[bi];
             for (Inst *inst = b->head; inst; inst = inst->next) {
                 if (inst->is_dead) continue;
-                if (inst->kind == IK_STORE || inst->kind == IK_MEMCPY ||
-                    inst->kind == IK_CALL  || inst->kind == IK_ICALL  ||
-                    inst->kind == IK_PUTCHAR) {
+                if (inst_writes_memory(inst) || inst->kind == IK_PUTCHAR) {
                     loop_store_free = 0;
                     break;
                 }
@@ -2143,8 +2102,8 @@ void opt_licm(Function *f) {
                     // Exclude type conversions — they lower to a single AND or
                     // sign-extend instruction (1–2 cycles); hoisting extends a
                     // live range across the loop for negligible savings.
-                    if (inst->kind == IK_SEXT8  || inst->kind == IK_SEXT16 ||
-                        inst->kind == IK_ZEXT   || inst->kind == IK_TRUNC) continue;
+                    if (inst->kind == IK_SEXT8 || inst->kind == IK_SEXT16 ||
+                        inst->kind == IK_TRUNC) continue;
                     // Must be the only definition in the loop (no phi-vars
                     // or CSE-eliminated duplicates)
                     if (def_count[did] != 1) continue;
@@ -2200,10 +2159,7 @@ void opt_licm(Function *f) {
             Block *b = inst->block;
 
             // Unlink
-            if (inst->prev) inst->prev->next = inst->next;
-            else            b->head = inst->next;
-            if (inst->next) inst->next->prev = inst->prev;
-            else            b->tail = inst->prev;
+            inst_unlink(b, inst);
 
             // Insert before pre-header terminator
             inst_insert_before(preheader->tail, inst);
@@ -2226,9 +2182,9 @@ void opt_licm(Function *f) {
 // defined in P, thread the branch into P directly.
 //
 // After threading, P's IK_JMP becomes IK_BR with B's targets, B's copies
-// that define the branch condition are pulled into P, and P's edges are
-// updated.  If B becomes predecessor-less it will be cleaned up by
-// opt_remove_dead_blocks.
+// are duplicated at the end of P (P no longer passes through B, so it must
+// execute them itself), and P's edges are updated.  If B becomes
+// predecessor-less it will be cleaned up by opt_remove_dead_blocks.
 //
 // This enables compare+branch fusion (P5) in emit.c for cases like
 // core_state_transition where a comparison is separated from its branch
@@ -2244,6 +2200,21 @@ static int is_thin_branch_block(Block *b) {
         if (inst->kind != IK_COPY) return 0;
     }
     return 1;
+}
+
+// Duplicate B's live copies before P's terminator, in order. Threading P
+// past B is tail duplication of B; without this the copies are skipped on
+// the threaded path (tests/cases/opt/jump_thread_live_copy.c).
+static void clone_copies_into(Function *f, Block *b, Block *p) {
+    for (Inst *inst = b->head; inst && inst != b->tail; inst = inst->next) {
+        if (inst->is_dead) continue;
+        Inst *orig_def = inst->dst->def;
+        Inst *c = new_inst(f, p, IK_COPY, inst->dst);
+        inst->dst->def = orig_def;      // the copy in B stays the recorded def
+        c->line = inst->line;
+        inst_add_op(c, inst->ops[0]);
+        inst_insert_before(p->tail, c);
+    }
 }
 
 // Check if value v is defined in block b (directly or through val_resolve).
@@ -2288,6 +2259,7 @@ void opt_jump_thread(Function *f) {
                 // Fold: P's JMP → JMP to the taken target directly
                 Block *taken   = src->iconst ? br->target : br->target2;
 
+                clone_copies_into(f, b, p);
                 term->target = taken;
                 // term stays IK_JMP — just retarget it
 
@@ -2305,6 +2277,8 @@ void opt_jump_thread(Function *f) {
 
         Block *bt = br->target;   // true target
         Block *bf = br->target2;  // false target
+
+        clone_copies_into(f, b, p);
 
         // Rewrite P's terminator: IK_JMP → IK_BR.
         // Deep-copy the operand array: sharing br->ops between two live
@@ -2367,37 +2341,11 @@ void opt_remove_dead_blocks(Function *f) {
             if (bi == 0 || b->npreds > 0) {
                 f->blocks[new_n++] = b;
             } else {
-                // Dead block: strip outgoing edges from successors' pred lists.
-                // CRITICAL: phi operands are paired positionally with the
-                // pred list, so dropping a pred without dropping its phi op
-                // leaves the remaining ops mis-aligned. OOS would then emit
-                // the wrong value at the surviving predecessor — observed in
-                // NanoJPEG's njDecodeSOF where a dead `goto throw` left a
-                // phi(0, v_c) attached to preds[B_dead, B_live] become
-                // [B_live]; OOS picked the first phi op (0) for B_live and
-                // emitted `v = copy 0` on what should have been v_c, NULLing
-                // the pointer used by the next c->ssx access.
-                // (A bare block_remove_pred is NOT safe here for that reason.)
-                for (int k = 0; k < b->nsuccs; k++) {
-                    Block *succ = b->succs[k];
-                    int dead_pred_idx = -1;
-                    for (int j = 0; j < succ->npreds; j++) {
-                        if (succ->preds[j] == b) { dead_pred_idx = j; break; }
-                    }
-                    if (dead_pred_idx < 0) continue;
-                    /* Remove the matching phi op from every phi in succ.
-                     * Mirror the swap-with-last we do for the pred entry so
-                     * the index correspondence is preserved. */
-                    for (Inst *inst = succ->head; inst; inst = inst->next) {
-                        if (inst->kind != IK_PHI) continue;
-                        if (dead_pred_idx < inst->nops) {
-                            inst->ops[dead_pred_idx] = inst->ops[inst->nops - 1];
-                            inst->nops--;
-                        }
-                    }
-                    /* Now drop the pred itself with the same swap-with-last. */
-                    succ->preds[dead_pred_idx] = succ->preds[--succ->npreds];
-                }
+                // Dead block: drop its outgoing edges, each with the phi
+                // operand it is paired with (remove_edge_paired; a bare
+                // block_remove_pred would mis-pair the surviving operands).
+                while (b->nsuccs > 0)
+                    remove_edge_paired(b, b->succs[0]);
                 changed = 1;
                 opt_stat_dead_blk++;
             }
@@ -2814,16 +2762,7 @@ static void mark_live_values(Function *f, uint8_t *live) {
         for (int bi = 0; bi < f->nblocks; bi++) {
             for (Inst *inst = f->blocks[bi]->head; inst; inst = inst->next) {
                 if (inst->is_dead) continue;
-                int is_root;
-                switch (inst->kind) {
-                case IK_STORE: case IK_CALL: case IK_ICALL: case IK_PUTCHAR:
-                case IK_MEMCPY: case IK_BR: case IK_JMP: case IK_RET:
-                case IK_SWITCH:
-                    is_root = 1; break;
-                default:
-                    is_root = 0; break;
-                }
-                if (!is_root && (!inst->dst || !live[inst->dst->id])) continue;
+                if (inst_is_pure(inst) && !live[inst->dst->id]) continue;
                 for (int oi = 0; oi < inst->nops; oi++) {
                     Value *v = inst->ops[oi] ? val_resolve(inst->ops[oi]) : NULL;
                     if (v && v->kind == VAL_INST && v->id >= 0 &&
@@ -2978,7 +2917,6 @@ void opt_downcount(Function *f) {
         cmp->kind   = IK_NE;
         cmp->ops[1] = new_const(f, 0, cmp_iv->vtype);
         changed = 1;
-        opt_stat_downcount++;
     }
 
     free(live);
@@ -3127,20 +3065,7 @@ void opt_lsr(Function *f) {
 
     // Physically unlink dead instructions (the reduced MULs) so they don't
     // participate in OOS or subsequent passes.
-    for (int bi = 0; bi < f->nblocks; bi++) {
-        Block *b = f->blocks[bi];
-        Inst *inst = b->head;
-        while (inst) {
-            Inst *next = inst->next;
-            if (inst->is_dead) {
-                if (inst->prev) inst->prev->next = inst->next;
-                else            b->head = inst->next;
-                if (inst->next) inst->next->prev = inst->prev;
-                else            b->tail = inst->prev;
-            }
-            inst = next;
-        }
-    }
+    unlink_dead_insts(f);
 
     // Recount use_count after aliasing and unlinking.  The physical unlink
     // loop above has already removed all is_dead instructions from the list.
@@ -3359,20 +3284,7 @@ void opt_scalar_promote(Function *f) {
     if (!changed) return;
 
     // Unlink dead instructions
-    for (int bi = 0; bi < f->nblocks; bi++) {
-        Block *b = f->blocks[bi];
-        Inst *inst = b->head;
-        while (inst) {
-            Inst *next = inst->next;
-            if (inst->is_dead) {
-                if (inst->prev) inst->prev->next = inst->next;
-                else            b->head = inst->next;
-                if (inst->next) inst->next->prev = inst->prev;
-                else            b->tail = inst->prev;
-            }
-            inst = next;
-        }
-    }
+    unlink_dead_insts(f);
 
     // Recount use_count after aliasing and unlinking.  The physical unlink
     // loop above has already removed all is_dead instructions from the list.
@@ -3876,8 +3788,7 @@ int opt_frame_promote(Function *f) {
                         cp->line = i->line;
                     }
                 }
-                if (i->prev) i->prev->next = i->next; else b->head = i->next;
-                if (i->next) i->next->prev = i->prev; else b->tail = i->prev;
+                inst_unlink(b, i);
                 i->is_dead = 1;
                 changed++;
             }
@@ -3903,8 +3814,7 @@ int opt_frame_promote(Function *f) {
             if (!same) same = new_value(f, VAL_UNDEF, phi->dst->vtype);
             phi->dst->alias = same;
             Block *b = phi->block;
-            if (phi->prev) phi->prev->next = phi->next; else b->head = phi->next;
-            if (phi->next) phi->next->prev = phi->prev; else b->tail = phi->prev;
+            inst_unlink(b, phi);
             phi->is_dead = 1;
             again = 1;
         }

@@ -208,9 +208,9 @@ PSEUDOS = {
 INVARIANTS = [('SP & 3', 'alignment error: SP misaligned'), ('BP & 3', 'alignment error: BP misaligned')]
 
 PRIMITIVES = {'fadd': 2, 'fsub': 2, 'fmul': 2, 'fdiv': 2, 'flt': 2, 'fle': 2, 'itof': 1, 'ftoi': 1, 'frecip': 1, 'frsqrt': 1}
-PRIMITIVE_PREFIX = 'cpu5_'
-PRIMITIVE_C = 'cpu5/fpu_model.h'
-PRIMITIVE_PY = 'cpu5/fpu_model.py'
+PRIMITIVE_PREFIX = 'cpu4_'
+PRIMITIVE_C = 'cpu4/fpu_model.h'
+PRIMITIVE_PY = 'cpu4/fpu_model.py'
 
 SEMANTICS_PREAMBLE = """
 State: R[0..15] are 32-bit; PC, SP, BP, LR are 16-bit; H is the halt flag.

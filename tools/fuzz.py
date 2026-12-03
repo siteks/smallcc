@@ -28,14 +28,17 @@ Usage:
 """
 
 import argparse
+import os
 import random
-import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-SMALLCC = ROOT / "smallcc"
-SIM_C = ROOT / "sim_c"
+import harness
+
+ROOT = Path(harness.ROOT)
+SMALLCC = Path(harness.SMALLCC)
+SIM_C = Path(harness.SIM)
 ARCH = "cpu4"          # -arch NAME (set from the command line)
 FAILDIR = ROOT / "fuzz_failures"
 
@@ -143,24 +146,7 @@ class Gen:
 
 # ---- oracles ---------------------------------------------------------------
 
-class Timeout:
-    returncode = -1
-    stdout = ""
-    stderr = "TIMEOUT"
-
-
-def run(cmd, env=None, timeout=20):
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        return Timeout()
-
-
-def r0_of(stdout):
-    import re
-    m = re.search(r"r0:([0-9a-f]{8})", stdout)
-    return m.group(1) if m else None
+TIMEOUT = 20    # seconds per compile or run; a timeout counts as a failure (returncode -1)
 
 
 def check_one(seed, tmpdir, keep):
@@ -172,35 +158,31 @@ def check_one(seed, tmpdir, keep):
 
     for tag, extra in [("O2", ["-O2"]), ("O0", ["-O0"])]:
         asm = tmpdir / f"fuzz_{seed}_{tag}.s"
-        p = run([str(SMALLCC), "-arch", ARCH, *extra, "-o", str(asm), str(cfile)])
+        p = harness.compile(ARCH, [cfile], asm, extra, timeout=TIMEOUT)
         if p.returncode != 0:
             fail = f"compile {tag} failed:\n{p.stderr}"
             break
-        s = run([str(SIM_C), "-arch", ARCH, "-maxsteps", "10000000", str(asm)])
-        r0 = r0_of(s.stdout)
-        if s.returncode != 0 or r0 is None:
+        s = harness.run_sim(ARCH, str(asm), maxsteps=10000000, timeout=TIMEOUT)
+        if s.returncode != 0 or s.r0 is None:
             fail = f"sim_c {tag} failed:\n{s.stdout}{s.stderr}"
             break
-        results[f"sim/{tag}"] = r0
+        results[f"sim/{tag}"] = s.r0
 
     if not fail:
         for tag in ["runoos", "runirc"]:
-            p = run([str(SMALLCC), "-arch", ARCH, f"-{tag}", str(cfile)])
-            r0 = r0_of(p.stdout)
-            if p.returncode != 0 or r0 is None:
+            p = harness.run_irsim(ARCH, tag, [cfile], timeout=TIMEOUT)
+            if p.returncode != 0 or p.r0 is None:
                 fail = f"{tag} failed:\n{p.stdout}{p.stderr}"
                 break
-            results[tag] = r0
+            results[tag] = p.r0
 
     if not fail:
-        import os
-        env = dict(os.environ, IR_VERIFY="1")
-        p = run([str(SMALLCC), "-arch", ARCH, "-o", "/dev/null", str(cfile)], env=env)
+        p = harness.compile(ARCH, [cfile], "/dev/null", timeout=TIMEOUT, env=dict(os.environ, IR_VERIFY="1"))
         if p.returncode != 0:
             fail = f"IR_VERIFY failed:\n{p.stderr}"
 
     if not fail and len(set(results.values())) > 1:
-        fail = "oracle divergence: " + ", ".join(f"{k}={v}" for k, v in results.items())
+        fail = "oracle divergence: " + ", ".join(f"{k}={v & 0xffffffff:08x}" for k, v in results.items())
 
     if fail:
         FAILDIR.mkdir(exist_ok=True)
@@ -230,7 +212,6 @@ def main():
     if not SMALLCC.exists() or not SIM_C.exists():
         sys.exit("build smallcc and sim_c first (make smallcc sim_c)")
 
-    import tempfile
     nfail = 0
     with tempfile.TemporaryDirectory() as td:
         tmpdir = Path(td)

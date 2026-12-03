@@ -469,28 +469,6 @@ static int resolve_const(Value *v, int *out) {
 // fold fires; 0 for kinds that fall through (DIV/MOD/float) and need
 // their operands in registers.  Whether the fold fires depends only on
 // the operation kind, never on the operand values.
-static int p7_fold(InstKind kind, int32_t a, int32_t b, int32_t *result) {
-    uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
-    switch (kind) {
-    case IK_ADD:  *result = a + b;  return 1;
-    case IK_SUB:  *result = a - b;  return 1;
-    case IK_MUL:  *result = a * b;  return 1;
-    case IK_AND:  *result = a & b;  return 1;
-    case IK_OR:   *result = a | b;  return 1;
-    case IK_XOR:  *result = a ^ b;  return 1;
-    case IK_SHL:  *result = (int32_t)(ua << (ub & 31)); return 1;
-    case IK_SHR:  *result = a >> (ub & 31); return 1;   // signed; IK_USHR is logical
-    case IK_USHR: *result = (int32_t)(ua >> (ub & 31)); return 1;
-    case IK_EQ:   *result = (a == b); return 1;
-    case IK_NE:   *result = (a != b); return 1;
-    case IK_LT:   *result = (a < b);  return 1;
-    case IK_ULT:  *result = (ua < ub); return 1;
-    case IK_LE:   *result = (a <= b);  return 1;
-    case IK_ULE:  *result = (ua <= ub); return 1;
-    default:      return 0;
-    }
-}
-
 // P8/P14: AND(x, kv) with a single constant operand — zxb/zxw for
 // 0xFF/0xFFFF (P8), andi/andli for anything andli's sign-extended
 // immediate holds (P14), e.g. & 0xfffff000 as andli -4096 on CPU5.
@@ -584,10 +562,6 @@ static void emit_inst(Inst *inst, FILE *out) {
         break;
     }
 
-    case IK_PHI:
-        // Phis should have been eliminated by out_of_ssa
-        break;
-
     // ALU binary ops
     case IK_ADD: case IK_SUB: case IK_MUL:
     case IK_DIV: case IK_UDIV:
@@ -636,13 +610,13 @@ static void emit_inst(Inst *inst, FILE *out) {
 
         // P7: Both operands are compile-time constants — fold at emit time.
         // Handles both VAL_CONST operands and VAL_INST from IK_CONST instructions
-        // (e.g. AND(mask, const) from legalize Pass D TRUNC/ZEXT lowering).
+        // (e.g. AND(mask, const) from legalize Pass D TRUNC lowering).
         // Folding here is safe: IRC is done, no interference-graph impact.
         if (k0 && k1) {
             int32_t a = c0 ? op0->iconst : op0->def->imm;
             int32_t b = c1 ? op1->iconst : op1->def->imm;
             int32_t result;
-            if (p7_fold(inst->kind, a, b, &result)) {
+            if (fold_int_binop(inst->kind, a, b, &result)) {
                 emit_imm(out, rd, result);
                 break;
             }
@@ -910,11 +884,9 @@ static void emit_inst(Inst *inst, FILE *out) {
         }
         break;
     }
-    case IK_ZEXT:
     case IK_TRUNC: {
-        // legalize_function() lowered ZEXT/TRUNC with mask_size < 4 to
-        // IK_CONST + IK_AND before IRC, so any remaining ZEXT/TRUNC here
-        // is the mask_size >= 4 case (no masking needed — just copy).
+        // legalize Pass D lowered every TRUNC narrower than 4 bytes to
+        // IK_CONST + IK_AND, so one that remains needs no mask: just copy.
         if (!dst || inst->nops < 1) break;
         int r1 = get_val_reg(out, inst->ops[0], rd);
         emit_mov(out, rd, r1);
@@ -1194,16 +1166,7 @@ static void emit_inst(Inst *inst, FILE *out) {
         break;
     }
 
-    case IK_BR: {
-        // if ops[0] goto target else target2
-        if (inst->nops < 1) break;
-        int r1 = get_val_reg(out, inst->ops[0], 0);
-        if (inst->target)
-            fprintf(out, "    jnz %s, _%s_B%d\n", regname(r1), g_cur_func_name, inst->target->id);
-        if (inst->target2)
-            fprintf(out, "    j _%s_B%d\n", g_cur_func_name, inst->target2->id);
-        break;
-    }
+    // IK_BR is emitted by emit_function_body, which knows the block layout.
 
     case IK_JMP: {
         if (inst->target)
@@ -1230,8 +1193,18 @@ static void emit_inst(Inst *inst, FILE *out) {
 // emit_function — helpers
 // ============================================================
 
+// How a block's terminating IK_BR is emitted.
+typedef enum {
+    FUSE_NONE = 0,   // jnz/jz on the condition register
+    FUSE_RR,         // P5:  compare+branch on two registers (F3c)
+    FUSE_RK,         // P5+: constant operand loaded into a scratch, then as P5
+    FUSE_ZERO,       // P6:  EQ/NE against zero -> jz/jnz
+    FUSE_CBEQ,       // P17: EQ/NE against a small constant -> cbeq/cbne (F0c)
+    FUSE_SZERO,      // P21: signed compare against zero -> bltz family (F3d)
+} FuseKind;
+
 typedef struct {
-    int         fused;     // 0=none, 1=P5 two-reg, 2=P5+ const-operand, 3=P6 zero-test, 4=P17 cbeq/cbne, 5=P21 signed zero-compare (bltz family)
+    FuseKind    fused;
     const char *imnem;     // P21: mnemonic with the branch sense inverted
     const char *mnem;      // F3c branch mnemonic (beq/bne/blt/ble/blts/bles)
     int         p0, p1;    // physical registers of the comparison operands
@@ -1506,17 +1479,9 @@ static void sink_consts(Function *f) {
             if (!still_before || before == inst->next) continue;
 
             // Unlink from current position
-            if (inst->prev) inst->prev->next = inst->next;
-            else b->head = inst->next;
-            if (inst->next) inst->next->prev = inst->prev;
-            else b->tail = inst->prev;
+            inst_unlink(b, inst);
 
-            // Insert before target
-            inst->prev = before->prev;
-            inst->next = before;
-            if (before->prev) before->prev->next = inst;
-            else b->head = inst;
-            before->prev = inst;
+            inst_insert_before(before, inst);
         }
     }
 }
@@ -1643,12 +1608,12 @@ static void mark_dead_consts(Function *f) {
             int is_k1 = (o1 && o1->kind == VAL_CONST) || ik1;
 
             // P7: both operands constant — the fold eliminates the entire
-            // ALU op, so neither IK_CONST is needed.  p7_fold ignores its
+            // ALU op, so neither IK_CONST is needed.  fold_int_binop ignores its
             // operand values when deciding whether it fires; DIV/MOD/float
             // ops fall through and need registers.
             if (is_k0 && is_k1) {
                 int32_t dummy;
-                if (p7_fold(inst->kind, 0, 0, &dummy)) {
+                if (fold_int_binop(inst->kind, 0, 0, &dummy)) {
                     if (ik0 && o0->use_count <= 1) o0->def->is_dead = 1;
                     if (ik1 && o1->use_count <= 1) o1->def->is_dead = 1;
                 }
@@ -1944,7 +1909,7 @@ static int block_size_from_offsets(Function *f, int bi,
 // "3 bytes × instruction count" heuristic with measured bytes.
 // fuse[] must be zeroed by the caller on the first call. On subsequent
 // calls (fixpoint iteration), already-committed entries are preserved:
-// a block with fuse[bi].fused != 0 is skipped. Any committed fusion
+// a block with fuse[bi].fused != FUSE_NONE is skipped. Any committed fusion
 // only shrinks blocks (marks cmp as is_dead, compact terminator), so
 // re-measuring after each call is monotonic.
 // Exact reach check on a dry-run's text: every PC-relative branch to one of
@@ -2004,7 +1969,7 @@ static int detect_branch_fusions(Function *f, BranchFuse *fuse,
                                  const int *block_size) {
     int committed = 0;
     for (int fbi = 0; fbi < f->nblocks; fbi++) {
-        if (fuse[fbi].fused != 0) continue;
+        if (fuse[fbi].fused != FUSE_NONE) continue;
         if (g_no_fuse && g_no_fuse[fbi]) continue;
         Block *fb  = f->blocks[fbi];
         Inst  *term = fb->tail;
@@ -2043,10 +2008,9 @@ static int detect_branch_fusions(Function *f, BranchFuse *fuse,
         if (def->kind == IK_NE && def->nops >= 2) {
             Value *a = val_resolve(def->ops[0]);
             Value *b = val_resolve(def->ops[1]);
-            Value *zero_side = NULL, *other_side = NULL;
-            if (b && b->kind == VAL_CONST && b->iconst == 0) { zero_side = b; other_side = a; }
-            else if (a && a->kind == VAL_CONST && a->iconst == 0) { zero_side = a; other_side = b; }
-            (void)zero_side;
+            Value *other_side = NULL;
+            if (b && b->kind == VAL_CONST && b->iconst == 0) other_side = a;
+            else if (a && a->kind == VAL_CONST && a->iconst == 0) other_side = b;
             if (other_side && other_side->kind == VAL_INST && other_side->def &&
                 other_side->def->block == fb && !other_side->def->is_dead &&
                 (other_side->def->kind == IK_SHL || other_side->def->kind == IK_MUL) &&
@@ -2155,7 +2119,7 @@ static int detect_branch_fusions(Function *f, BranchFuse *fuse,
                 if (zero_v && zero_v->kind == VAL_INST && zero_v->def &&
                     zero_v->use_count <= 1)
                     zero_v->def->is_dead = 1;
-                fuse[fbi].fused  = 3;
+                fuse[fbi].fused  = FUSE_ZERO;
                 fuse[fbi].p0     = test_val->phys_reg;
                 fuse[fbi].is_eq  = (def->kind == IK_EQ);
                 committed++;
@@ -2183,7 +2147,7 @@ static int detect_branch_fusions(Function *f, BranchFuse *fuse,
                 Value *zero_v = (tv == dop0) ? dop1 : dop0;
                 if (zero_v && zero_v->kind == VAL_INST && zero_v->def && zero_v->use_count <= 1)
                     zero_v->def->is_dead = 1;
-                fuse[fbi].fused = 5;
+                fuse[fbi].fused = FUSE_SZERO;
                 fuse[fbi].mnem  = mn;
                 fuse[fbi].imnem = imn;
                 fuse[fbi].p0    = tv->phys_reg;
@@ -2209,38 +2173,16 @@ static int detect_branch_fusions(Function *f, BranchFuse *fuse,
             else if (dop1 && dop1->kind == VAL_INST && dop1->phys_reg >= 0 &&
                      resolve_const(dop0, &tmp) && isa_imm_fits("cbeq", 0, tmp))
                 { cb_reg = dop1; cb_k = tmp; }
-            if (cb_reg) {
-                // Determine which target we'll actually branch to
-                Block *next_det = (fbi + 1 < f->nblocks) ? f->blocks[fbi + 1] : NULL;
-                int will_inv = (term->target == next_det && term->target2 != NULL);
-                Block *cb_tgt = will_inv ? term->target2 : term->target;
-                int cb_tbi = -1;
-                for (int k = 0; k < f->nblocks; k++)
-                    if (f->blocks[k] == cb_tgt) { cb_tbi = k; break; }
-                if (cb_tbi >= 0) {
-                    int cb_lo = (fbi < cb_tbi) ? fbi + 1 : cb_tbi;
-                    int cb_hi = (fbi < cb_tbi) ? cb_tbi : fbi + 1;   // backward: its own block too
-                    int cb_est = 0;
-                    if (block_size) {
-                        for (int k = cb_lo; k < cb_hi; k++) cb_est += block_size[k];
-                    } else {
-                        for (int k = cb_lo; k < cb_hi; k++)
-                            for (Inst *ii = f->blocks[k]->head; ii; ii = ii->next)
-                                if (!ii->is_dead) cb_est += 3;
-                    }
-                    // cbeq's displacement reach (br_reach; CPU4 F0c ±511),
-                    // with the same margins as P5.
-                    int p17_cap = br_reach("cbeq") - (block_size ? 11 : 61);
-                    if (cb_est <= p17_cap) {
-                        def->is_dead        = 1;
-                        fuse[fbi].fused     = 4;
-                        fuse[fbi].p0        = cb_reg->phys_reg;
-                        fuse[fbi].const_val = cb_k;
-                        fuse[fbi].is_eq     = (def->kind == IK_EQ);
-                        committed++;
-                        continue;
-                    }
-                }
+            // cbeq's displacement reach (br_reach; CPU4 F0c ±511), against the
+            // distance estimated above, with the same margins as P5.
+            if (cb_reg && est_bytes <= br_reach("cbeq") - (block_size ? 11 : 61)) {
+                def->is_dead        = 1;
+                fuse[fbi].fused     = FUSE_CBEQ;
+                fuse[fbi].p0        = cb_reg->phys_reg;
+                fuse[fbi].const_val = cb_k;
+                fuse[fbi].is_eq     = (def->kind == IK_EQ);
+                committed++;
+                continue;
             }
         }
 
@@ -2251,7 +2193,7 @@ static int detect_branch_fusions(Function *f, BranchFuse *fuse,
             def->is_dead     = 1;
             if (chain_ne)    chain_ne->is_dead = 1;
             if (chain_shift) chain_shift->is_dead = 1;
-            fuse[fbi].fused  = 1;
+            fuse[fbi].fused  = FUSE_RR;
             fuse[fbi].mnem   = mnem;
             fuse[fbi].p0     = dop0->phys_reg;
             fuse[fbi].p1     = dop1->phys_reg;
@@ -2289,7 +2231,7 @@ static int detect_branch_fusions(Function *f, BranchFuse *fuse,
                     if (chain_ne)    chain_ne->is_dead = 1;
                     if (chain_shift) chain_shift->is_dead = 1;
                     if (looked_through) looked_through->is_dead = 1;
-                    fuse[fbi].fused     = 2;
+                    fuse[fbi].fused     = FUSE_RK;
                     fuse[fbi].mnem      = mnem;
                     fuse[fbi].p0        = rp;
                     fuse[fbi].p1        = sc;
@@ -2308,15 +2250,15 @@ static int detect_branch_fusions(Function *f, BranchFuse *fuse,
 // entry (P5/P5+/P6/P17; fused == 0 emits a plain jz/jnz on cond_reg).
 // `invert` flips the branch sense — used when branching to the false
 // target so the trailing `j` can be dropped.  Callers only invert the
-// single-register forms (fused 0/3/4); P5/P5+ have no inverted mnemonic.
+// single-register forms; P5/P5+ (FUSE_RR, FUSE_RK) have no inverted mnemonic.
 static void emit_fused_branch(FILE *out, const BranchFuse *bf, int cond_reg,
                               int invert, const char *fname, int target_id) {
     switch (bf->fused) {
-    case 1:  // P5: two-register compare+branch
+    case FUSE_RR:  // P5: two-register compare+branch
         fprintf(out, "    %s %s, %s, _%s_B%d\n", bf->mnem,
                 regname(bf->p0), regname(bf->p1), fname, target_id);
         break;
-    case 2:  // P5+: materialize const into scratch (p1), then compare+branch
+    case FUSE_RK:  // P5+: materialize const into scratch (p1), then compare+branch
         emit_imm(out, bf->p1, bf->const_val);
         if (bf->swap)
             fprintf(out, "    %s %s, %s, _%s_B%d\n", bf->mnem,
@@ -2325,21 +2267,21 @@ static void emit_fused_branch(FILE *out, const BranchFuse *bf, int cond_reg,
             fprintf(out, "    %s %s, %s, _%s_B%d\n", bf->mnem,
                     regname(bf->p0), regname(bf->p1), fname, target_id);
         break;
-    case 3:  // P6: zero-test → jz/jnz
+    case FUSE_ZERO:  // P6: zero-test → jz/jnz
         fprintf(out, "    %s %s, _%s_B%d\n",
                 (bf->is_eq ^ invert) ? "jz" : "jnz",
                 regname(bf->p0), fname, target_id);
         break;
-    case 4:  // P17: cbeq/cbne with 7-bit constant
+    case FUSE_CBEQ:  // P17: cbeq/cbne with 7-bit constant
         fprintf(out, "    %s %s, %d, _%s_B%d\n",
                 (bf->is_eq ^ invert) ? "cbeq" : "cbne",
                 regname(bf->p0), bf->const_val, fname, target_id);
         break;
-    case 5:  // P21: signed compare against zero (F3d)
+    case FUSE_SZERO:  // P21: signed compare against zero (F3d)
         fprintf(out, "    %s %s, _%s_B%d\n",
                 invert ? bf->imnem : bf->mnem, regname(bf->p0), fname, target_id);
         break;
-    default: // unfused: plain jnz/jz on the condition register
+    case FUSE_NONE:  // plain jnz/jz on the condition register
         fprintf(out, "    %s %s, _%s_B%d\n", invert ? "jz" : "jnz",
                 regname(cond_reg), fname, target_id);
         break;
@@ -2385,7 +2327,7 @@ static int detect_dbnz(Function *f, BranchFuse *fuse,
         for (int i = 0; i < f->nblocks; i++)
             if (f->blocks[i] == hdr) { hbi = i; break; }
         if (hbi < 0) continue;
-        if (fuse[hbi].fused != 3 || fuse[hbi].is_eq) continue;  // jnz form only
+        if (fuse[hbi].fused != FUSE_ZERO || fuse[hbi].is_eq) continue;  // jnz form only
 
         // Find the in-place decrement of the tested register in the latch.
         // It need not be the last instruction: dbnz effectively moves the
@@ -2486,11 +2428,10 @@ static int emit_rotated_branch(Function *f, FILE *out, Inst *inst,
         return 1;
     }
 
-    // Range check for fused F3c / F0c forms (fused == 1, 2, 4). The fused == 0
-    // path emits an unfused jnz/jz (F3e, 16-bit absolute) which has no range
-    // limit; the fused == 3 path also emits jz/jnz (F3e). We only need to
+    // Range check for the PC-relative fused forms. FUSE_NONE and FUSE_ZERO
+    // emit jnz/jz (F3e, 16-bit absolute), which has no range limit. We only need to
     // guard the F3c/F0c forms.
-    if ((fuse[hbi].fused == 1 || fuse[hbi].fused == 2 || fuse[hbi].fused == 4 || fuse[hbi].fused == 5)
+    if ((fuse[hbi].fused == FUSE_RR || fuse[hbi].fused == FUSE_RK || fuse[hbi].fused == FUSE_CBEQ || fuse[hbi].fused == FUSE_SZERO)
         && block_start && hdr_br->target) {
         int tgt_id = hdr_br->target->id;
         int tgt_off = block_start[tgt_id];
@@ -2503,7 +2444,7 @@ static int emit_rotated_branch(Function *f, FILE *out, Inst *inst,
         // Branch is encoded as (rel-to-end-of-instruction). The fused form
         // is 3 bytes; its end is at cur_offset + 3.
         int disp = tgt_off - (cur_offset + 3);
-        const char *fm = fuse[hbi].fused == 4 ? "cbeq" : fuse[hbi].fused == 5 ? "bltz" : "beq";
+        const char *fm = fuse[hbi].fused == FUSE_CBEQ ? "cbeq" : fuse[hbi].fused == FUSE_SZERO ? "bltz" : "beq";
         int reach = br_reach(fm);
         if (disp > reach || disp < -(reach + 1)) {
             // Out of F3c/F0c reach — sticky decision so we don't oscillate.
@@ -2512,10 +2453,10 @@ static int emit_rotated_branch(Function *f, FILE *out, Inst *inst,
         }
     }
 
-    // P17 (fused == 4) is never rotated (no rotated cbeq/cbne emission);
+    // P17 (FUSE_CBEQ) is never rotated (no rotated cbeq/cbne emission);
     // it still goes through the range check above so the sticky no_rotate
     // decision stays consistent across dry-runs.
-    if (fuse[hbi].fused == 4) return 0;
+    if (fuse[hbi].fused == FUSE_CBEQ) return 0;
 
     if (hdr_br->target)
         emit_fused_branch(out, &fuse[hbi], cond->phys_reg, /*invert=*/0,
@@ -2543,8 +2484,7 @@ static void emit_function_body(Function *f, FILE *out, BranchFuse *fuse,
                                regmask_t *blk_live_regs,
                                int callee_frame, int callee_save[MAX_GPR],
                                int frame, int ann_live,
-                               const int *block_start, const int *block_size,
-                               uint8_t *no_rotate) {
+                               const int *block_start, uint8_t *no_rotate) {
     struct JtInfo { Inst *inst; int lo, hi; } *jt_info = NULL;   // tables, emitted after the body
     int jt_count = 0, jt_cap = 0;
     int ann_prev_line = 0;
@@ -2640,15 +2580,25 @@ static void emit_function_body(Function *f, FILE *out, BranchFuse *fuse,
                 fprintf(out, "    ret\n");
             } else if (inst->kind == IK_BR && !inst->is_dead && inst->nops >= 1) {
                 Block *next_blk = (bi + 1 < f->nblocks) ? f->blocks[bi + 1] : NULL;
-                int fz = fuse[bi].fused;
+                FuseKind fz = fuse[bi].fused;
+                // A constant condition (only at -O0, where branch folding is
+                // off) is a plain jump: loading it into a scratch register
+                // would clobber whatever lives there.
+                Value *cv = val_resolve(inst->ops[0]);
+                if (fz == FUSE_NONE && cv && cv->kind == VAL_CONST) {
+                    Block *taken = cv->iconst ? inst->target : inst->target2;
+                    if (taken && taken != next_blk)
+                        fprintf(out, "    j _%s_B%d\n", f->name, taken->id);
+                    continue;
+                }
                 // Materialize an unfused condition before deciding the target.
                 int cond_reg = -1;
-                if (fz == 0) cond_reg = get_val_reg(out, inst->ops[0], 0);
+                if (fz == FUSE_NONE) cond_reg = get_val_reg(out, inst->ops[0], 0);
                 // Branch inversion: when the true target is the fall-through
                 // block, branch on the inverted condition to the false target
                 // and drop the trailing j.  Only the single-register forms
                 // (unfused / P6 / P17) have an inverted mnemonic.
-                int can_invert = (fz == 0 || fz == 3 || fz == 4 || fz == 5);
+                int can_invert = (fz != FUSE_RR && fz != FUSE_RK);
                 int inverted = can_invert && inst->target == next_blk &&
                                inst->target2;
                 Block *tgt = inverted ? inst->target2 : inst->target;
@@ -2815,6 +2765,29 @@ static void emit_function_body(Function *f, FILE *out, BranchFuse *fuse,
     free(jt_info);
 }
 
+// Dry run: emit the body to a buffer and measure it into block_start[] and
+// block_size[]. Returns the text (the caller frees it), its length in *len.
+// cur_block_start is the previous measurement the body's own decisions use
+// (NULL on the first run); it may be block_start itself.
+static char *measure_body(Function *f, BranchFuse *fuse, regmask_t *blk_live_regs,
+                          int callee_frame, int callee_save[MAX_GPR], int frame,
+                          const int *cur_block_start, uint8_t *no_rotate,
+                          int *block_start, int *block_size, size_t *len) {
+    char *mbuf = NULL; size_t mlen = 0;
+    FILE *mf = open_memstream(&mbuf, &mlen);
+    emit_function_body(f, mf, fuse, blk_live_regs, callee_frame,
+                       callee_save, frame, /*ann_live=*/0,
+                       cur_block_start, no_rotate);
+    fflush(mf);
+    fclose(mf);
+    int total_bytes = 0;
+    parse_block_offsets(f, mbuf, mlen, block_start, &total_bytes);
+    for (int bi = 0; bi < f->nblocks; bi++)
+        block_size[bi] = block_size_from_offsets(f, bi, block_start, total_bytes);
+    if (len) *len = mlen;
+    return mbuf;
+}
+
 void emit_function(Function *f, FILE *out) {
     if (!f || f->nblocks == 0) return;
 
@@ -2873,7 +2846,7 @@ void emit_function(Function *f, FILE *out) {
     //      fusions emit the unfused 8-byte cmp+jnz+j sequence).
     //   2. Parse block-start offsets and derive per-block byte sizes.
     //   3. Call detect_branch_fusions with exact sizes. It skips blocks
-    //      already committed (fuse[bi].fused != 0) and only adds new fusions.
+    //      already committed (fuse[bi].fused != FUSE_NONE) and only adds new fusions.
     //   4. Repeat until no new commits: each commit shrinks its block, which
     //      may bring previously-out-of-range candidates into range.
     int max_id = 0;
@@ -2908,18 +2881,8 @@ void emit_function(Function *f, FILE *out) {
     for (int attempt = 0; ; attempt++) {
     int committed;
     do {
-        char *mbuf = NULL; size_t mlen = 0;
-        FILE *mf = open_memstream(&mbuf, &mlen);
-        emit_function_body(f, mf, fuse, blk_live_regs, callee_frame,
-                           callee_save, frame, /*ann_live=*/0,
-                           cur_block_start, NULL, no_rotate);
-        fflush(mf);
-        fclose(mf);
-        int total_bytes = 0;
-        parse_block_offsets(f, mbuf, mlen, block_start, &total_bytes);
-        free(mbuf);
-        for (int bi = 0; bi < f->nblocks; bi++)
-            block_size[bi] = block_size_from_offsets(f, bi, block_start, total_bytes);
+        free(measure_body(f, fuse, blk_live_regs, callee_frame, callee_save, frame,
+                          cur_block_start, no_rotate, block_start, block_size, NULL));
         cur_block_start = block_start;   // available from iter 2 onward
         committed = detect_branch_fusions(f, fuse, block_size)
                   + detect_dbnz(f, fuse, cur_block_start, block_size, no_rotate);
@@ -2934,17 +2897,9 @@ void emit_function(Function *f, FILE *out) {
     // the whole search restarts.
     int newbad = 0;
     {
-        char *mbuf = NULL; size_t mlen = 0;
-        FILE *mf = open_memstream(&mbuf, &mlen);
-        emit_function_body(f, mf, fuse, blk_live_regs, callee_frame,
-                           callee_save, frame, /*ann_live=*/0,
-                           cur_block_start, NULL, no_rotate);
-        fflush(mf);
-        fclose(mf);
-        int total_bytes = 0;
-        parse_block_offsets(f, mbuf, mlen, block_start, &total_bytes);
-        for (int bi = 0; bi < f->nblocks; bi++)
-            block_size[bi] = block_size_from_offsets(f, bi, block_start, total_bytes);
+        size_t mlen;
+        char *mbuf = measure_body(f, fuse, blk_live_regs, callee_frame, callee_save, frame,
+                                  cur_block_start, no_rotate, block_start, block_size, &mlen);
         memset(bad, 0, f->nblocks * sizeof(uint8_t));
         if (check_branch_reach(f, mbuf, mlen, block_start, bad))
             for (int bi = 0; bi < f->nblocks; bi++)
@@ -2962,7 +2917,7 @@ void emit_function(Function *f, FILE *out) {
     int ann_live = (getenv("LIVE_REGS") != NULL);
     emit_function_body(f, out, fuse, blk_live_regs, callee_frame,
                        callee_save, frame, ann_live,
-                       block_start, block_size, no_rotate);
+                       block_start, no_rotate);
 
     // Report emit-time scratch borrows so callers' clobber masks include
     // registers this function writes that never appear as IR-level dsts.
@@ -2970,209 +2925,43 @@ void emit_function(Function *f, FILE *out) {
 }
 
 // ============================================================
-// emit_globals — emit data section from Sexp program
+// Data section
 // ============================================================
 
-static void emit_sx_data(Sx *sx, FILE *out);
+static void emit_static_obj(const StaticObj *o, FILE *out) {
+    if (o->size >= 2) fprintf(out, "    align\n");
+    fprintf(out, "%s:\n", o->label);
+    if (o->bss) { fprintf(out, "    allocb %d\n", o->size); return; }
 
-static const char *sx_tag(Sx *sx) {
-    if (!sx || sx->kind != SX_PAIR) return NULL;
-    Sx *car = sx->car;
-    if (!car || car->kind != SX_SYM) return NULL;
-    return car->s;
+    int emitted = 0;
+    for (int i = 0; i < o->nitems; i++) {
+        const StaticItem *it = &o->items[i];
+        if (it->label)          fprintf(out, "    long %s\n", it->label);
+        else if (it->size == 0) fprintf(out, "    allocb %d\n", it->val);            // padding
+        else if (it->size == 1) fprintf(out, "    byte %d\n", it->val & 0xff);
+        else if (it->size == 2) fprintf(out, "    word %d\n", it->val & 0xffff);
+        else if (it->size == 4) fprintf(out, "    long %d\n", it->val);
+        else                    fprintf(out, "    allocb %d\n", it->size);
+        emitted += it->label ? PTR_SIZE : it->size ? it->size : it->val;
+    }
+    if (emitted < o->size) fprintf(out, "    allocb %d\n", o->size - emitted);
 }
 
-static Sx *emit_sx_nth(Sx *sx, int n) {
-    // nth element of a list (0-indexed)
-    Sx *cur = sx;
-    for (int i = 0; i < n; i++) {
-        if (!cur || cur->kind != SX_PAIR) return NULL;
-        cur = cur->cdr;
-    }
-    if (!cur || cur->kind != SX_PAIR) return NULL;
-    return cur->car;
+// Initialised objects go to init_out and zero-filled ones to bss_out, so
+// crt0 can clear the BSS region without touching initialised data.
+void emit_static_data(const StaticObj *objs, FILE *init_out, FILE *bss_out) {
+    for (const StaticObj *o = objs; o; o = o->next)
+        emit_static_obj(o, o->bss ? bss_out : init_out);
 }
 
-// Returns 1 if the gvar is pure BSS (no init, or SX_INT 0).
-static int gvar_is_bss(Sx *sx) {
-    Sx *init_sx = emit_sx_nth(sx, 3);
-    if (!init_sx) return 1;
-    if (init_sx->kind == SX_INT && init_sx->i == 0) return 1;
-    return 0;
-}
-
-void emit_globals(Sx *program, FILE *init_out, FILE *bss_out) {
-    if (!program) return;
-    // program is (program item...)
-    // Each item is either (func ...) or (gvar name type value) or (strlit id str)
-    // Two passes: initialized data first (strlit + non-BSS gvar) to init_out,
-    // then zero-init gvars to bss_out. Separating these lets the crt0 clearmem
-    // zero only the BSS region without destroying string literals.
-    Sx *list = program->kind == SX_PAIR ? program->cdr : NULL;
-    for (Sx *cur = list; cur && cur->kind == SX_PAIR; cur = cur->cdr) {
-        Sx *item = cur->car;
-        const char *tag = sx_tag(item);
-        if (!tag) continue;
-        if (strcmp(tag, "strlit") == 0) emit_sx_data(item, init_out);
-        else if (strcmp(tag, "gvar") == 0 && !gvar_is_bss(item)) emit_sx_data(item, init_out);
-    }
-    for (Sx *cur = list; cur && cur->kind == SX_PAIR; cur = cur->cdr) {
-        Sx *item = cur->car;
-        const char *tag = sx_tag(item);
-        if (!tag) continue;
-        if (strcmp(tag, "gvar") == 0 && gvar_is_bss(item)) emit_sx_data(item, bss_out);
-    }
-}
-
-static void emit_sx_data(Sx *sx, FILE *out) {
-    const char *tag = sx_tag(sx);
-    if (!tag) return;
-
-    if (strcmp(tag, "strlit") == 0) {
-        // (strlit "label" byte0 byte1 ... byteN)
-        Sx *name_sx = emit_sx_nth(sx, 1);
-        if (!name_sx) return;
-        const char *label = (name_sx->kind == SX_STR || name_sx->kind == SX_SYM)
-                            ? name_sx->s : NULL;
-        if (!label) return;
-        fprintf(out, "%s:\n", label);
-        // Bytes start at element 2
-        Sx *cur = sx->cdr; // skip "strlit"
-        if (cur) cur = cur->cdr; // skip label name
-        while (cur && cur->kind == SX_PAIR) {
-            Sx *b = cur->car;
-            if (b && b->kind == SX_INT)
-                fprintf(out, "    byte %d\n", b->i & 0xff);
-            cur = cur->cdr;
-        }
-        return;
-    }
-
-    if (strcmp(tag, "gvar") == 0) {
-        // Format: (gvar name size [init_value])
-        // init_value may be: SX_INT (scalar), (strref "label") (pointer to string), absent (zero)
-        Sx *name_sx = emit_sx_nth(sx, 1);
-        Sx *size_sx = emit_sx_nth(sx, 2);
-        Sx *init_sx = emit_sx_nth(sx, 3);  // optional
-        if (!name_sx) return;
-        const char *name = (name_sx->kind == SX_SYM || name_sx->kind == SX_STR) ? name_sx->s : "?";
-        int size = size_sx && size_sx->kind == SX_INT ? size_sx->i : 2;
-
-        // Emit alignment directive for multi-byte globals
-        if (size >= 2) fprintf(out, "    align\n");
-        fprintf(out, "%s:\n", name);
-
-        // Check for strref init: (strref "label") → emit pointer-sized address.
-        // ILP32: pointers are 4 bytes (long), not 2 (word).
-        int handled = 0;
-        if (init_sx && init_sx->kind == SX_PAIR) {
-            Sx *tag2 = init_sx->car;
-            if (tag2 && tag2->kind == SX_SYM && strcmp(tag2->s, "strref") == 0) {
-                Sx *lbl = init_sx->cdr ? init_sx->cdr->car : NULL;
-                if (lbl && (lbl->kind == SX_STR || lbl->kind == SX_SYM))
-                    fprintf(out, "    long %s\n", lbl->s);
-                else
-                    fprintf(out, "    allocb %d\n", size);
-                handled = 1;
-            } else if (tag2 && tag2->kind == SX_SYM && strcmp(tag2->s, "strbytes") == 0) {
-                // Inline bytes for char[] = "string"
-                Sx *cur2 = init_sx->cdr;
-                while (cur2 && cur2->kind == SX_PAIR) {
-                    Sx *b = cur2->car;
-                    if (b && b->kind == SX_INT)
-                        fprintf(out, "    byte %d\n", b->i & 0xff);
-                    cur2 = cur2->cdr;
-                }
-                handled = 1;
-            }
-        }
-        // Struct initializer: (gfields (size value) (size value) ...)
-        // Heterogeneous element sizes per declared field; (0 N) emits N pad bytes.
-        if (!handled && init_sx && init_sx->kind == SX_PAIR) {
-            Sx *tag2 = init_sx->car;
-            if (tag2 && tag2->kind == SX_SYM && strcmp(tag2->s, "gfields") == 0) {
-                int emitted = 0;
-                Sx *cur2 = init_sx->cdr;
-                while (cur2 && cur2->kind == SX_PAIR) {
-                    Sx *pair = cur2->car;
-                    if (pair && pair->kind == SX_PAIR) {
-                        Sx *sz_sx  = pair->car;
-                        Sx *val_sx = pair->cdr ? pair->cdr->car : NULL;
-                        // strref (pointer-to-string) is encoded as (strref "label")
-                        if (sz_sx && sz_sx->kind == SX_SYM && strcmp(sz_sx->s, "strref") == 0) {
-                            if (val_sx && (val_sx->kind == SX_STR || val_sx->kind == SX_SYM))
-                                fprintf(out, "    long %s\n", val_sx->s);
-                            emitted += PTR_SIZE;
-                        } else if (sz_sx && sz_sx->kind == SX_INT && val_sx && val_sx->kind == SX_INT) {
-                            int sz = sz_sx->i;
-                            int val = val_sx->i;
-                            if (sz == 0)        fprintf(out, "    allocb %d\n", val); // pad
-                            else if (sz == 1)   fprintf(out, "    byte %d\n", val & 0xff);
-                            else if (sz == 2)   fprintf(out, "    word %d\n", val & 0xffff);
-                            else if (sz == 4)   fprintf(out, "    long %d\n", val);
-                            else                fprintf(out, "    allocb %d\n", sz);
-                            emitted += (sz == 0 ? val : sz);
-                        }
-                    }
-                    cur2 = cur2->cdr;
-                }
-                int remaining = size - emitted;
-                if (remaining > 0) fprintf(out, "    allocb %d\n", remaining);
-                handled = 1;
-            }
-        }
-        // Array initializer list: (ginit elem_size v0 v1 ...)
-        if (!handled && init_sx && init_sx->kind == SX_PAIR) {
-            Sx *tag2 = init_sx->car;
-            if (tag2 && tag2->kind == SX_SYM && strcmp(tag2->s, "ginit") == 0) {
-                Sx *es_sx = init_sx->cdr ? init_sx->cdr->car : NULL;
-                int esize = (es_sx && es_sx->kind == SX_INT) ? es_sx->i : 2;
-                Sx *vals = init_sx->cdr ? init_sx->cdr->cdr : NULL;
-                int emitted = 0;
-                while (vals && vals->kind == SX_PAIR) {
-                    Sx *v = vals->car;
-                    if (v && v->kind == SX_INT) {
-                        if (esize == 1)      fprintf(out, "    byte %d\n", v->i & 0xff);
-                        else if (esize == 2) fprintf(out, "    word %d\n", v->i & 0xffff);
-                        else if (esize == 4) fprintf(out, "    long %d\n", v->i);
-                        emitted += esize;
-                    } else if (v && v->kind == SX_PAIR) {
-                        // strref element: (strref "label") — pointer-typed slot.
-                        // ILP32: pointers are 4 bytes, so emit `long`. Under
-                        // the old LP32 model this was 2 bytes (`word`); the
-                        // mismatch caused arrays of pointers like
-                        //   static char *intpat[4] = { "5012", "1234", ... }
-                        // to lay out at 2-byte stride while the indexer used
-                        // sizeof(char*)==4, reading a different element than
-                        // the source named.
-                        Sx *t2 = v->car;
-                        if (t2 && t2->kind == SX_SYM && strcmp(t2->s, "strref") == 0) {
-                            Sx *lbl = v->cdr ? v->cdr->car : NULL;
-                            if (lbl && (lbl->kind == SX_STR || lbl->kind == SX_SYM))
-                                fprintf(out, "    long %s\n", lbl->s);
-                            emitted += PTR_SIZE;
-                        }
-                    }
-                    vals = vals->cdr;
-                }
-                int remaining = size - emitted;
-                if (remaining > 0) fprintf(out, "    allocb %d\n", remaining);
-                handled = 1;
-            }
-        }
-        if (!handled) {
-            if (!init_sx || (init_sx->kind == SX_INT && init_sx->i == 0)) {
-                fprintf(out, "    allocb %d\n", size);
-            } else if (init_sx->kind == SX_INT) {
-                int val = init_sx->i;
-                if (size == 1)      fprintf(out, "    byte %d\n", val & 0xff);
-                else if (size == 2) fprintf(out, "    word %d\n", val & 0xffff);
-                else if (size == 4) fprintf(out, "    long %d\n", val);
-                else                fprintf(out, "    allocb %d\n", size);
-            } else {
-                fprintf(out, "    allocb %d\n", size);
-            }
-        }
-        return;
+// Write the string literals interned since the last strlit_mark_emitted.
+void emit_pending_strlits(FILE *out) {
+    for (int id = strlit_pending_first(); id < strlit_count(); id++) {
+        const char *data; int len;
+        strlit_get(id, &data, &len);
+        fprintf(out, "_l%d:\n", id);
+        for (int j = 0; j < len; j++)
+            fprintf(out, "    byte %d\n", (unsigned char)data[j]);
+        fprintf(out, "    byte 0\n");
     }
 }

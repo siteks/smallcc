@@ -5,7 +5,7 @@
 #ifndef CPU5_EXEC_GEN_H
 #define CPU5_EXEC_GEN_H
 
-#include "../cpu5/fpu_model.h"
+#include "../cpu4/fpu_model.h"
 
 /* ret: SP = BP; BP = M32[SP]; PC = M32[SP] >> 16; SP = SP + 4 */
 static void cpu5_gx_ret(Core *cc, uint32_t w, uint16_t oldpc) {
@@ -173,14 +173,14 @@ static void cpu5_gx_zxb(Core *cc, uint32_t w, uint16_t oldpc) {
 static void cpu5_gx_itof(Core *cc, uint32_t w, uint16_t oldpc) {
     const uint32_t f_rd = ((w >> 0) & 0xfu); (void)f_rd;
     (void)w; (void)oldpc;
-    cc->r[f_rd] = cpu5_itof(cc->r[f_rd]);
+    cc->r[f_rd] = cpu4_itof(cc->r[f_rd]);
 }
 
 /* ftoi: R[rd] = ftoi(R[rd]) */
 static void cpu5_gx_ftoi(Core *cc, uint32_t w, uint16_t oldpc) {
     const uint32_t f_rd = ((w >> 0) & 0xfu); (void)f_rd;
     (void)w; (void)oldpc;
-    cc->r[f_rd] = cpu5_ftoi(cc->r[f_rd]);
+    cc->r[f_rd] = cpu4_ftoi(cc->r[f_rd]);
 }
 
 /* jlr: LR = PC; PC = R[rd] */
@@ -216,14 +216,14 @@ static void cpu5_gx_neg(Core *cc, uint32_t w, uint16_t oldpc) {
 static void cpu5_gx_frecip(Core *cc, uint32_t w, uint16_t oldpc) {
     const uint32_t f_rd = ((w >> 0) & 0xfu); (void)f_rd;
     (void)w; (void)oldpc;
-    cc->r[f_rd] = cpu5_frecip(cc->r[f_rd]);
+    cc->r[f_rd] = cpu4_frecip(cc->r[f_rd]);
 }
 
 /* frsqrt: R[rd] = frsqrt(R[rd]) */
 static void cpu5_gx_frsqrt(Core *cc, uint32_t w, uint16_t oldpc) {
     const uint32_t f_rd = ((w >> 0) & 0xfu); (void)f_rd;
     (void)w; (void)oldpc;
-    cc->r[f_rd] = cpu5_frsqrt(cc->r[f_rd]);
+    cc->r[f_rd] = cpu4_frsqrt(cc->r[f_rd]);
 }
 
 /* putchar: putchar(R[rd]) */
@@ -521,7 +521,7 @@ static void cpu5_gx_fadd(Core *cc, uint32_t w, uint16_t oldpc) {
     const uint32_t f_rx = ((w >> 4) & 0xfu); (void)f_rx;
     const uint32_t f_ry = ((w >> 0) & 0xfu); (void)f_ry;
     (void)w; (void)oldpc;
-    cc->r[f_rd] = cpu5_fadd(cc->r[f_rx], cc->r[f_ry]);
+    cc->r[f_rd] = cpu4_fadd(cc->r[f_rx], cc->r[f_ry]);
 }
 
 /* fsub: R[rd] = fsub(R[rx], R[ry]) */
@@ -530,7 +530,7 @@ static void cpu5_gx_fsub(Core *cc, uint32_t w, uint16_t oldpc) {
     const uint32_t f_rx = ((w >> 4) & 0xfu); (void)f_rx;
     const uint32_t f_ry = ((w >> 0) & 0xfu); (void)f_ry;
     (void)w; (void)oldpc;
-    cc->r[f_rd] = cpu5_fsub(cc->r[f_rx], cc->r[f_ry]);
+    cc->r[f_rd] = cpu4_fsub(cc->r[f_rx], cc->r[f_ry]);
 }
 
 /* fmul: R[rd] = fmul(R[rx], R[ry]) */
@@ -539,7 +539,7 @@ static void cpu5_gx_fmul(Core *cc, uint32_t w, uint16_t oldpc) {
     const uint32_t f_rx = ((w >> 4) & 0xfu); (void)f_rx;
     const uint32_t f_ry = ((w >> 0) & 0xfu); (void)f_ry;
     (void)w; (void)oldpc;
-    cc->r[f_rd] = cpu5_fmul(cc->r[f_rx], cc->r[f_ry]);
+    cc->r[f_rd] = cpu4_fmul(cc->r[f_rx], cc->r[f_ry]);
 }
 
 /* fdiv: R[rd] = fdiv(R[rx], R[ry]) */
@@ -548,7 +548,7 @@ static void cpu5_gx_fdiv(Core *cc, uint32_t w, uint16_t oldpc) {
     const uint32_t f_rx = ((w >> 4) & 0xfu); (void)f_rx;
     const uint32_t f_ry = ((w >> 0) & 0xfu); (void)f_ry;
     (void)w; (void)oldpc;
-    cc->r[f_rd] = cpu5_fdiv(cc->r[f_rx], cc->r[f_ry]);
+    cc->r[f_rd] = cpu4_fdiv(cc->r[f_rx], cc->r[f_ry]);
 }
 
 /* flt: R[rd] = flt(R[rx], R[ry]) */
@@ -557,7 +557,7 @@ static void cpu5_gx_flt(Core *cc, uint32_t w, uint16_t oldpc) {
     const uint32_t f_rx = ((w >> 4) & 0xfu); (void)f_rx;
     const uint32_t f_ry = ((w >> 0) & 0xfu); (void)f_ry;
     (void)w; (void)oldpc;
-    cc->r[f_rd] = cpu5_flt(cc->r[f_rx], cc->r[f_ry]);
+    cc->r[f_rd] = cpu4_flt(cc->r[f_rx], cc->r[f_ry]);
 }
 
 /* fle: R[rd] = fle(R[rx], R[ry]) */
@@ -566,7 +566,7 @@ static void cpu5_gx_fle(Core *cc, uint32_t w, uint16_t oldpc) {
     const uint32_t f_rx = ((w >> 4) & 0xfu); (void)f_rx;
     const uint32_t f_ry = ((w >> 0) & 0xfu); (void)f_ry;
     (void)w; (void)oldpc;
-    cc->r[f_rd] = cpu5_fle(cc->r[f_rx], cc->r[f_ry]);
+    cc->r[f_rd] = cpu4_fle(cc->r[f_rx], cc->r[f_ry]);
 }
 
 /* zxwor: R[rd] = zx(R[rx] | R[ry], 16) */

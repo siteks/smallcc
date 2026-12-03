@@ -18,14 +18,16 @@ EXPECT_COMPILE_FAIL tests are arch-independent and always run as a single item.
 """
 
 import pytest
-import subprocess
-import re
 import os
+import sys
 import tempfile
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'tools'))
+import harness
+
 IRSIM_MODES = ['runoos', 'runirc']
-CPU4_MAXSTEPS = 100_000   # generous limit for recursive/expensive tests
 
 
 def pytest_addoption(parser):
@@ -35,36 +37,24 @@ def pytest_addoption(parser):
                      help='Comma-separated ISAs to compile and simulate for (smallcc/sim_c -arch)')
 
 
-def parse_meta(path):
-    """Read // magic comments from the top of a .c file."""
-    meta = {}
-    with open(path) as f:
-        for line in f:
-            stripped = line.strip()
-            if not stripped.startswith('//'):
-                break
-            m = re.match(r'//\s*(\w+)(?::\s*(.*))?', stripped)
-            if m:
-                meta[m.group(1)] = m.group(2) if m.group(2) is not None else True
-    return meta
-
-
 def pytest_collect_file(parent, file_path):
     if file_path.suffix == '.c':
-        meta = parse_meta(file_path)
+        meta = harness.parse_meta(file_path)
         if any(k.startswith('EXPECT') for k in meta):
-            return CTestFile.from_parent(parent, path=file_path)
+            f = CTestFile.from_parent(parent, path=file_path)
+            f.meta = meta
+            return f
 
 
 class CTestFile(pytest.File):
     def collect(self):
-        meta = parse_meta(self.path)
+        meta = self.meta
         irsim = self.config.getoption('--irsim')
         arches = [a for a in self.config.getoption('--arch').split(',') if a]
         if 'EXPECT_COMPILE_FAIL' in meta:
             # Compile errors are arch-independent; run once
             yield CTestItem.from_parent(self, name=self.path.stem,
-                                        path=self.path, arch=arches[0])
+                                        path=self.path, arch=arches[0], meta=meta)
         else:
             if irsim and (meta.get('TARGET') == 'hw'
                           or self.path.parent.name in ('hw', 'multicore')
@@ -77,17 +67,17 @@ class CTestFile(pytest.File):
             modes = IRSIM_MODES if irsim else arches
             for arch in modes:
                 yield CTestItem.from_parent(self, name=arch,
-                                            path=self.path, arch=arch)
+                                            path=self.path, arch=arch, meta=meta)
 
 
 class CTestItem(pytest.Item):
-    def __init__(self, *, path, arch, **kw):
+    def __init__(self, *, path, arch, meta, **kw):
         super().__init__(**kw)
         self.src_path = path
         self.arch = arch      # an ISA, or an irsim mode
         self.isa = arch if arch not in IRSIM_MODES else \
             [a for a in self.config.getoption('--arch').split(',') if a][0]
-        self.meta = parse_meta(path)
+        self.meta = meta
         if 'XFAIL' in self.meta:
             # A reproducer for a known bug (// XFAIL: issue NNNN ...). Strict in sim_c
             # mode: once the bug is fixed the case passes, pytest reports XPASS as a
@@ -97,64 +87,40 @@ class CTestItem(pytest.Item):
             self.add_marker(pytest.mark.xfail(reason=str(self.meta['XFAIL']),
                                               strict=arch not in IRSIM_MODES))
 
+    def check(self, res, what):
+        """EXPECT_R0 and EXPECT_STDOUT against a harness.Result (putchar output is on stderr)."""
+        meta = self.meta
+        if 'EXPECT_R0' in meta:
+            assert res.r0 is not None, f"no r0 in {what} output: {res.stdout!r}"
+            expected = int(meta['EXPECT_R0'])
+            assert res.r0 == expected, \
+                f"r0={res.r0} (0x{res.r0 & 0xffffffff:08x}), expected {expected}"
+        if 'EXPECT_STDOUT' in meta:
+            expected_out = meta['EXPECT_STDOUT'].replace('\\n', '\n').replace('\\t', '\t')
+            assert res.stderr == expected_out, \
+                f"putchar output {res.stderr!r}, expected {expected_out!r}"
+
     def runtest(self):
         meta = self.meta
-        src_dir = self.src_path.parent
-        root = Path(__file__).parent.parent
-
-        # Resolve file list
-        if 'FILES' in meta:
-            files = [str(src_dir / f) for f in meta['FILES'].split()]
-        else:
-            files = [str(self.src_path)]
+        files, cflags, target, sim_args = harness.case_fields(self.src_path, meta)
+        # SMALLCC_FLAGS: e.g. -Oparam=... for a whole run; CFLAGS: verbatim per-case compiler flags
+        flags = os.environ.get('SMALLCC_FLAGS', '').split() + cflags
 
         if self.arch in IRSIM_MODES:
-            # IR interpreter: smallcc -arch cpu4 -runoos/-runirc prints r0 to stdout,
-            # putchar output to stderr — no separate simulator step needed.
-            run_cmd = [str(root / 'smallcc'), '-arch', self.isa,
-                       f'-{self.arch}']
-            run_cmd += os.environ.get('SMALLCC_FLAGS', '').split()   # e.g. -Oparam=... for a whole run
-            if 'CFLAGS' in meta:
-                run_cmd += meta['CFLAGS'].split()
-            run_cmd += files
-            sim = subprocess.run(run_cmd, capture_output=True, text=True)
-
-            assert sim.returncode == 0, \
-                f"irsim failed (exit {sim.returncode}):\n{sim.stderr}"
-
-            if 'EXPECT_R0' in meta:
-                m = re.search(r'r0:([0-9a-f]{8})', sim.stdout)
-                assert m, f"no r0 in irsim output: {sim.stdout!r}"
-                r0 = int(m.group(1), 16)
-                if r0 > 0x7fffffff:
-                    r0 -= 0x100000000
-                expected = int(meta['EXPECT_R0'])
-                assert r0 == expected, \
-                    f"r0={r0} (0x{r0 & 0xffffffff:08x}), expected {expected}"
-
-            if 'EXPECT_STDOUT' in meta:
-                expected_out = meta['EXPECT_STDOUT'].replace('\\n', '\n').replace('\\t', '\t')
-                assert sim.stderr == expected_out, \
-                    f"putchar output {sim.stderr!r}, expected {expected_out!r}"
-
+            # IR interpreter: smallcc -runoos/-runirc prints r0 to stdout,
+            # putchar output to stderr; no separate simulator step needed.
+            res = harness.run_irsim(self.isa, self.arch, files, flags)
+            assert res.returncode == 0, \
+                f"irsim failed (exit {res.returncode}):\n{res.stderr}"
+            self.check(res, 'irsim')
             return
 
-        target = meta.get('TARGET', 'sim')
         if target not in ('sim', 'hw'):
             raise pytest.fail.Exception(f"invalid TARGET {target!r} (expected sim or hw)")
 
         with tempfile.TemporaryDirectory() as tmp:
             asm = os.path.join(tmp, 'out.s')
-
-            # Compile with -arch cpu4 -target <target>
-            compile_cmd = [str(root / 'smallcc'), '-arch', self.isa,
-                           '-target', target, '-o', asm]
-            compile_cmd += os.environ.get('SMALLCC_FLAGS', '').split()   # e.g. -Oparam=... for a whole run
-            if 'CFLAGS' in meta:                      # // CFLAGS: -Opass=fmadd  (verbatim compiler flags)
-                compile_cmd += meta['CFLAGS'].split()
-            compile_cmd += files
-
-            proc = subprocess.run(compile_cmd, capture_output=True, text=True)
+            proc = harness.compile(self.isa, files, asm, flags, target)
 
             if 'EXPECT_COMPILE_FAIL' in meta:
                 assert proc.returncode != 0, \
@@ -164,32 +130,13 @@ class CTestItem(pytest.Item):
             assert proc.returncode == 0, \
                 f"compile failed (exit {proc.returncode}):\n{proc.stderr}"
 
-            # Simulate with sim_c -arch cpu4; for hw target, request framebuffer dump.
-            # SIM_ARGS passes extra flags verbatim (e.g. // SIM_ARGS: -cores 4);
-            # {dir} is the test file's directory (for -load ADDR {dir}/data).
-            sim_cmd = [str(root / 'sim_c'), '-arch', self.isa]
-            if target == 'hw':
-                sim_cmd.append('-dumpfb')
-            if 'SIM_ARGS' in meta:
-                sim_cmd += meta['SIM_ARGS'].replace('{dir}', str(self.path.parent)).split()
-            sim_cmd.append(asm)
-
-            sim = subprocess.run(sim_cmd, capture_output=True, text=True)
-
-            if 'EXPECT_R0' in meta:
-                m = re.search(r'r0:([0-9a-f]{8})', sim.stdout)
-                assert m, f"no r0 in sim output: {sim.stdout!r}"
-                r0 = int(m.group(1), 16)
-                if r0 > 0x7fffffff:
-                    r0 -= 0x100000000
-                expected = int(meta['EXPECT_R0'])
-                assert r0 == expected, \
-                    f"r0={r0} (0x{r0 & 0xffffffff:08x}), expected {expected}"
-
-            if 'EXPECT_STDOUT' in meta:
-                expected_out = meta['EXPECT_STDOUT'].replace('\\n', '\n').replace('\\t', '\t')
-                assert sim.stderr == expected_out, \
-                    f"putchar output {sim.stderr!r}, expected {expected_out!r}"
+            # For the hw target, request the framebuffer dump. SIM_ARGS passes extra
+            # flags verbatim (e.g. // SIM_ARGS: -cores 4); {dir} is the test file's
+            # directory (for -load ADDR {dir}/data).
+            res = harness.run_sim(self.isa, asm, (['-dumpfb'] if target == 'hw' else []) + sim_args)
+            assert res.returncode == 0, \
+                f"sim_c failed (exit {res.returncode}):\n{res.stderr}"
+            self.check(res, 'sim')
 
     def repr_failure(self, excinfo):
         return str(excinfo.value)

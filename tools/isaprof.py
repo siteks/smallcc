@@ -22,20 +22,20 @@ comes from the real encoding, whatever the ISA:
   wide consts  immw + immwh pairs: 32-bit constants no immediate field held
 
 Workloads (default: all): the corpus (every tests/cases program, each
-weighted equally in the dynamic average), CoreMark, the ray tracer and the
+weighted equally in the dynamic average), CoreMark, the ray tracer (skipped
+when its source is missing; SMALLCC_RAYTRACER names another path) and the
 NanoJPEG decode.
 
   tools/isaprof.py --arch cpu5
   tools/isaprof.py --arch cpu4 --json prof4.json --only coremark,raytracer
   tools/isaprof.py --arch cpu5 prog.c other.s    # just these programs
 """
-import argparse, collections, json, os, re, subprocess, sys, tempfile
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+import argparse, collections, json, os, subprocess, sys, tempfile
+import harness
+from harness import ROOT, SIM
 sys.path.insert(0, ROOT)
 from isatool import model
 
-MONO = os.path.dirname(os.path.dirname(ROOT))
-SMALLCC, SIM = os.path.join(ROOT, 'smallcc'), os.path.join(ROOT, 'sim_c')
 SIGNED = ('simm', 'index', 'bytes', 'pcrel')
 
 
@@ -67,38 +67,13 @@ class Workload:
 
 
 def corpus_workloads():
-    out = []
-    for dirpath, _, files in os.walk(os.path.join(ROOT, 'tests', 'cases')):
-        for f in sorted(files):
-            if not f.endswith('.c'):
-                continue
-            p = os.path.join(dirpath, f)
-            meta = {}
-            for line in open(p):
-                if not line.startswith('//'):
-                    break
-                m = re.match(r'//\s*([A-Z0-9_]+):?\s*(.*)', line)
-                if m:
-                    meta[m.group(1)] = m.group(2).strip()
-            if not any(k.startswith('EXPECT_R0') or k == 'EXPECT_STDOUT' for k in meta):
-                continue
-            if 'EXPECT_COMPILE_FAIL' in meta or 'XFAIL' in meta:
-                continue
-            srcs = [os.path.join(dirpath, x) for x in meta['FILES'].split()] if 'FILES' in meta else [p]
-            out.append(Workload(os.path.relpath(p, os.path.join(ROOT, 'tests', 'cases')), srcs,
-                                meta.get('CFLAGS', '').split(), meta.get('SIM_ARGS', '').split(),
-                                meta.get('TARGET', 'sim')))
-    return out
+    return [Workload(os.path.relpath(p, harness.CASES), srcs, cflags, sim_args, target)
+            for p, _, srcs, cflags, target, sim_args in harness.corpus(require=('EXPECT_R0', 'EXPECT_STDOUT'))]
 
 
 def named_workloads():
-    return {
-        'coremark': Workload('coremark', [os.path.join(ROOT, 'bench', 'coremark', 'coremark_single.c')]),
-        'raytracer': Workload('raytracer', [os.path.join(MONO, 'sw', 'raytracer', 'src', 'raytracer.c')],
-                              sim_args=['-maxsteps', '200000000']),
-        'jpeg': Workload('jpeg', [os.path.join(ROOT, 'tests', 'cases', 'jpeg', 'jpeg_test.c')],
-                         sim_args=['-maxsteps', '100000000']),
-    }
+    return {n: Workload(n, w.sources, sim_args=['-maxsteps', str(w.maxsteps)])
+            for n, w in harness.workloads().items()}
 
 
 class Profiler:
@@ -130,31 +105,20 @@ class Profiler:
         if wl.sources[0].endswith('.s'):
             asm = wl.sources[0]
         else:
-            cmd = [SMALLCC, '-arch', self.arch, '-target', wl.target, *wl.cflags, '-o', asm, *wl.sources]
-            p = subprocess.run(cmd, capture_output=True, text=True)
+            p = harness.compile(self.arch, wl.sources, asm, wl.cflags, wl.target)
             if p.returncode:
                 return None, f'compile failed: {p.stderr.strip()[:200]}'
         pc = os.path.join(tmp, 'p.pc')
         imap = os.path.join(tmp, 'p.imap')
         hexf = os.path.join(tmp, 'p.hex')
-        args = [a for a in wl.sim_args]
-        if '-maxsteps' not in args:
-            args += ['-maxsteps', '10000000']
         # The assembler's own instruction map: exact boundaries, even where
         # data sits between instructions (a linear disassembly loses sync).
-        subprocess.run([SIM, '-arch', self.arch, *args, '-pccount', pc, '-imap', imap, asm], capture_output=True)
+        harness.run_sim(self.arch, asm, [*wl.sim_args, '-pccount', pc, '-imap', imap],
+                        None if '-maxsteps' in wl.sim_args else 10_000_000)
         subprocess.run([SIM, '-arch', self.arch, '-hex', hexf, asm], capture_output=True)
-        counts = {}
-        if os.path.exists(pc):
-            for line in open(pc):
-                a, c = line.split()
-                counts[int(a, 16)] = int(c)
+        counts = harness.read_pccount(pc)
         image = [int(x, 16) for x in open(hexf).read().split()]
-        static = []
-        for line in open(imap):
-            a, n, _ = line.split()
-            a, n = int(a, 16), int(n)
-            static.append((a, image[a:a + n]))
+        static = [(a, image[a:a + n]) for a, n, _ in harness.read_imap(imap)]
         return (static, counts), None
 
 
@@ -327,7 +291,12 @@ def main():
         only = a.only.split(',') if a.only else ['corpus', 'coremark', 'raytracer', 'jpeg']
         named = named_workloads()
         for w in only:
-            groups[w] = corpus_workloads() if w == 'corpus' else [named[w]]
+            if w == 'corpus':
+                groups[w] = corpus_workloads()
+            elif w in named or w != 'raytracer':      # a missing ray tracer was noted by harness
+                groups[w] = [named[w]]
+        if not groups:
+            sys.exit('no workloads')
     results = collections.OrderedDict()
     with tempfile.TemporaryDirectory() as tmp:
         for g, wls in groups.items():

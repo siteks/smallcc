@@ -1,7 +1,6 @@
 .text=0
     immw    r0, 0xf000
     ssp     r0
-    ; clearmem _bss_start, _bss_end
     ; Zero the BSS region [_bss_start .. _bss_end).
     ; On real hardware there is no load-time image magic, so clear explicitly.
     immw    r1, _bss_start

@@ -467,11 +467,6 @@ static Block *execute_block(IrSim *sim, Block *b, SimFrame *frame)
             set_val(vreg, dst, (uint32_t)(int32_t)v);
             break;
         }
-        case IK_ZEXT: {
-            if (!dst || inst->nops < 1) break;
-            set_val(vreg, dst, get_val(vreg, inst->ops[0]));
-            break;
-        }
         case IK_TRUNC: {
             if (!dst || inst->nops < 1) break;
             int dsize = dst ? vt_size(dst->vtype) : 2;
@@ -736,127 +731,6 @@ static uint16_t alloc_data(IrSim *sim, const char *name, int size)
     return addr;
 }
 
-/*
- * Write the initial value of a gvar or strlit into mem[] at base_addr.
- * All labels must already be registered (pass-2 call after alloc_data pass).
- */
-static void write_global_data(IrSim *sim, Sx *item, uint16_t base_addr)
-{
-    const char *tag = sx_car_sym(item);
-    if (!tag) return;
-
-    if (strcmp(tag, "strlit") == 0) {
-        /* (strlit "label" byte0 byte1 ... byteN) — bytes start at element 2 */
-        uint16_t addr = base_addr;
-        Sx *cur = item->cdr;               /* skip "strlit" */
-        if (cur) cur = cur->cdr;           /* skip label */
-        while (cur && cur->kind == SX_PAIR) {
-            Sx *b = cur->car;
-            if (b && b->kind == SX_INT)
-                sim->mem[addr++] = (uint8_t)(b->i & 0xff);
-            cur = cur->cdr;
-        }
-        return;
-    }
-
-    if (strcmp(tag, "gvar") != 0) return;
-
-    /* (gvar name size [init]) */
-    Sx *size_sx = sx_nth(item, 2);
-    Sx *init_sx = sx_nth(item, 3);   /* optional */
-    int size = (size_sx && size_sx->kind == SX_INT) ? size_sx->i : 2;
-    uint16_t addr = base_addr;
-
-    if (!init_sx || (init_sx->kind == SX_INT && init_sx->i == 0)) {
-        /* zero-fill — already done by calloc */
-        return;
-    }
-    if (init_sx->kind == SX_INT) {
-        /* Scalar integer initializer */
-        mem_write(sim, addr, size, (uint32_t)init_sx->i);
-        return;
-    }
-    if (init_sx->kind == SX_PAIR) {
-        const char *itag = sx_car_sym(init_sx);
-        if (!itag) return;
-
-        if (strcmp(itag, "strref") == 0) {
-            /* Pointer to a string literal: (strref "label") */
-            Sx *lbl_sx = init_sx->cdr ? init_sx->cdr->car : NULL;
-            const char *lbl = (lbl_sx && (lbl_sx->kind == SX_STR || lbl_sx->kind == SX_SYM))
-                              ? lbl_sx->s : NULL;
-            if (lbl) mem_write(sim, addr, PTR_SIZE, lookup_gaddr(sim, lbl));
-            return;
-        }
-        if (strcmp(itag, "strbytes") == 0) {
-            /* Inline byte array for char[] = "string" initializers */
-            Sx *cur = init_sx->cdr;
-            while (cur && cur->kind == SX_PAIR) {
-                Sx *b = cur->car;
-                if (b && b->kind == SX_INT)
-                    sim->mem[addr++] = (uint8_t)(b->i & 0xff);
-                cur = cur->cdr;
-            }
-            return;
-        }
-        if (strcmp(itag, "gfields") == 0) {
-            /* Struct initializer: (gfields (size value) ...) — heterogeneous
-             * per-field sizes; (0 N) is N pad bytes; (strref "label") is a
-             * pointer-typed field. Mirrors emit_sx_data in emit.c. */
-            Sx *cur = init_sx->cdr;
-            int written = 0;
-            while (cur && cur->kind == SX_PAIR && written < size) {
-                Sx *pair = cur->car;
-                if (pair && pair->kind == SX_PAIR) {
-                    Sx *sz_sx  = pair->car;
-                    Sx *val_sx = pair->cdr ? pair->cdr->car : NULL;
-                    if (sz_sx && sz_sx->kind == SX_SYM && strcmp(sz_sx->s, "strref") == 0) {
-                        const char *lbl = (val_sx && (val_sx->kind == SX_STR || val_sx->kind == SX_SYM))
-                                          ? val_sx->s : NULL;
-                        if (lbl) mem_write(sim, addr, PTR_SIZE, lookup_gaddr(sim, lbl));
-                        addr += PTR_SIZE; written += PTR_SIZE;
-                    } else if (sz_sx && sz_sx->kind == SX_INT && val_sx && val_sx->kind == SX_INT) {
-                        int sz = sz_sx->i;
-                        if (sz == 0) { addr += val_sx->i; written += val_sx->i; } /* pad */
-                        else {
-                            mem_write(sim, addr, sz, (uint32_t)val_sx->i);
-                            addr += sz; written += sz;
-                        }
-                    }
-                }
-                cur = cur->cdr;
-            }
-            return;
-        }
-        if (strcmp(itag, "ginit") == 0) {
-            /* Array initializer: (ginit elem_size v0 v1 ...) */
-            Sx *es_sx = init_sx->cdr ? init_sx->cdr->car : NULL;
-            int esize = (es_sx && es_sx->kind == SX_INT) ? es_sx->i : 2;
-            Sx *vals  = init_sx->cdr ? init_sx->cdr->cdr : NULL;
-            int written = 0;
-            while (vals && vals->kind == SX_PAIR && written < size) {
-                Sx *v = vals->car;
-                if (v && v->kind == SX_INT) {
-                    mem_write(sim, addr, esize, (uint32_t)v->i);
-                    addr += esize; written += esize;
-                } else if (v && v->kind == SX_PAIR) {
-                    const char *vtag = sx_car_sym(v);
-                    if (vtag && strcmp(vtag, "strref") == 0) {
-                        Sx *lbl_sx = v->cdr ? v->cdr->car : NULL;
-                        const char *lbl = (lbl_sx && (lbl_sx->kind == SX_STR || lbl_sx->kind == SX_SYM))
-                                          ? lbl_sx->s : NULL;
-                        if (lbl) mem_write(sim, addr, PTR_SIZE, lookup_gaddr(sim, lbl));
-                        addr += PTR_SIZE; written += PTR_SIZE;
-                    }
-                }
-                vals = vals->cdr;
-            }
-            return;
-        }
-    }
-    /* Unknown init format — leave zero */
-}
-
 /* =========================================================================
  * Public API
  * ========================================================================= */
@@ -894,75 +768,51 @@ void irsim_add_function(IrSim *sim, Function *f)
     }
 }
 
-void irsim_add_strlit(IrSim *sim, const char *label, const char *data, int len)
+static void add_strlit(IrSim *sim, const char *label, const char *data, int len)
 {
-    if (!sim || !label) return;
     uint16_t addr = alloc_data(sim, label, len + 1);  // +1 for null terminator
     for (int i = 0; i < len; i++)
         sim->mem[addr + i] = (uint8_t)data[i];
     sim->mem[addr + len] = 0;
 }
 
-void irsim_populate_globals(IrSim *sim, Sx *program)
+void irsim_populate_globals(IrSim *sim, const StaticObj *objs)
 {
-    if (!program || !sim) return;
+    if (!sim) return;
 
-    /*
-     * Two-pass approach:
-     *   Pass 1 — walk the program list, allocate space and register addresses.
-     *   Pass 2 — write values (strref pointers need all labels registered first).
-     */
+    /* Allocate every object, then the pending string literals, and only then
+     * write values: an item may hold the address of any of those labels. */
     enum { MAX_PENDING = 1024 };
-    Sx      *pending_sx  [MAX_PENDING];
-    uint16_t pending_addr[MAX_PENDING];
+    const StaticObj *pending[MAX_PENDING];
+    uint16_t         pending_addr[MAX_PENDING];
     int npending = 0;
 
-    Sx *list = program->cdr;
-    while (list && list->kind == SX_PAIR) {
-        Sx *item = list->car;
-        const char *tag = sx_car_sym(item);
-        if (tag) {
-            if (strcmp(tag, "strlit") == 0) {
-                Sx *name_sx = sx_nth(item, 1);
-                const char *name = (name_sx && (name_sx->kind == SX_STR || name_sx->kind == SX_SYM))
-                                   ? name_sx->s : NULL;
-                if (name) {
-                    /* Count bytes (elements from index 2 onward) */
-                    int nbytes = 0;
-                    Sx *cur = item->cdr;
-                    if (cur) cur = cur->cdr;   /* skip label */
-                    while (cur && cur->kind == SX_PAIR) { nbytes++; cur = cur->cdr; }
-                    uint16_t addr = alloc_data(sim, name, nbytes);
-                    if (npending < MAX_PENDING) {
-                        pending_sx  [npending] = item;
-                        pending_addr[npending] = addr;
-                        npending++;
-                    }
-                }
-            } else if (strcmp(tag, "gvar") == 0) {
-                Sx *name_sx = sx_nth(item, 1);
-                Sx *size_sx = sx_nth(item, 2);
-                const char *name = (name_sx && (name_sx->kind == SX_STR || name_sx->kind == SX_SYM))
-                                   ? name_sx->s : NULL;
-                int size = (size_sx && size_sx->kind == SX_INT) ? size_sx->i : 2;
-                if (name) {
-                    uint16_t addr = alloc_data(sim, name, size);
-                    if (npending < MAX_PENDING) {
-                        pending_sx  [npending] = item;
-                        pending_addr[npending] = addr;
-                        npending++;
-                    }
-                }
-            }
+    for (const StaticObj *o = objs; o; o = o->next) {
+        uint16_t addr = alloc_data(sim, o->label, o->size);
+        if (!o->bss && npending < MAX_PENDING) {
+            pending[npending] = o;
+            pending_addr[npending++] = addr;
         }
-        list = list->cdr;
     }
-
-    /* Pass 2: write values now that all labels are known */
-    for (int i = 0; i < npending; i++)
-        write_global_data(sim, pending_sx[i], pending_addr[i]);
+    for (int id = strlit_pending_first(); id < strlit_count(); id++) {
+        char label[32]; const char *data; int len;
+        snprintf(label, sizeof label, "_l%d", id);
+        strlit_get(id, &data, &len);
+        add_strlit(sim, label, data, len);
+    }
+    for (int i = 0; i < npending; i++) {
+        const StaticObj *o = pending[i];
+        uint16_t addr = pending_addr[i];
+        int written = 0;
+        for (int k = 0; k < o->nitems && written < o->size; k++) {
+            const StaticItem *it = &o->items[k];
+            int n = it->label ? PTR_SIZE : it->size ? it->size : it->val;
+            if (it->label)     mem_write(sim, addr, PTR_SIZE, lookup_gaddr(sim, it->label));
+            else if (it->size) mem_write(sim, addr, it->size, (uint32_t)it->val);
+            addr += n; written += n;
+        }
+    }
 }
-
 uint32_t irsim_call_main(IrSim *sim)
 {
     Function *main_fn = lookup_fn(sim, "main");

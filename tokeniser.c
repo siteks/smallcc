@@ -13,42 +13,42 @@ TokenContext token_ctx;
 
 struct Keyword keywords[] =
 {
-    "auto",     TK_AUTO,
-    "break",    TK_BREAK,
-    "case",     TK_CASE,
-    "char",     TK_CHAR,
-    "const",    TK_CONST,
-    "continue", TK_CONTINUE,
-    "default",  TK_DEFAULT,
-    "do",       TK_DO,
-    "double",   TK_DOUBLE,
-    "else",     TK_ELSE,
-    "enum",     TK_ENUM,
-    "extern",   TK_EXTERN,
-    "float",    TK_FLOAT,
-    "for",      TK_FOR,
-    "goto",     TK_GOTO,
-    "if",       TK_IF,
-    "int",      TK_INT,
-    "long",     TK_LONG,
-    "register", TK_REGISTER,
-    "return",   TK_RETURN,
-    "short",    TK_SHORT,
-    "signed",   TK_SIGNED,
-    "sizeof",   TK_SIZEOF,
-    "static",   TK_STATIC,
-    "struct",   TK_STRUCT,
-    "switch",   TK_SWITCH,
-    "typedef",  TK_TYPEDEF,
-    "union",    TK_UNION,
-    "unsigned", TK_UNSIGNED,
-    "va_arg",   TK_VA_ARG,
-    "va_end",   TK_VA_END,
-    "va_start", TK_VA_START,
-    "void",     TK_VOID,
-    "volatile", TK_VOLATILE,
-    "while",    TK_WHILE,
-    "",         TK_INVALID,
+    { "auto",     TK_AUTO },
+    { "break",    TK_BREAK },
+    { "case",     TK_CASE },
+    { "char",     TK_CHAR },
+    { "const",    TK_CONST },
+    { "continue", TK_CONTINUE },
+    { "default",  TK_DEFAULT },
+    { "do",       TK_DO },
+    { "double",   TK_DOUBLE },
+    { "else",     TK_ELSE },
+    { "enum",     TK_ENUM },
+    { "extern",   TK_EXTERN },
+    { "float",    TK_FLOAT },
+    { "for",      TK_FOR },
+    { "goto",     TK_GOTO },
+    { "if",       TK_IF },
+    { "int",      TK_INT },
+    { "long",     TK_LONG },
+    { "register", TK_REGISTER },
+    { "return",   TK_RETURN },
+    { "short",    TK_SHORT },
+    { "signed",   TK_SIGNED },
+    { "sizeof",   TK_SIZEOF },
+    { "static",   TK_STATIC },
+    { "struct",   TK_STRUCT },
+    { "switch",   TK_SWITCH },
+    { "typedef",  TK_TYPEDEF },
+    { "union",    TK_UNION },
+    { "unsigned", TK_UNSIGNED },
+    { "va_arg",   TK_VA_ARG },
+    { "va_end",   TK_VA_END },
+    { "va_start", TK_VA_START },
+    { "void",     TK_VOID },
+    { "volatile", TK_VOLATILE },
+    { "while",    TK_WHILE },
+    { "",         TK_INVALID },
 };
 
 // All punctuator/operator tokens ordered longest-first for greedy matching.
@@ -192,6 +192,14 @@ bool is_type_name(Token_kind tk)
     return (unsigned)tk < sizeof(is_type_tok)/sizeof(is_type_tok[0]) && is_type_tok[tk];
 }
 
+// Step past the current token, remembering where it was for diagnostics.
+void next_token(void)
+{
+    token_ctx.last_line = token_ctx.current->line;
+    token_ctx.last_col  = token_ctx.current->col;
+    token_ctx.current   = token_ctx.current->next;
+}
+
 char *expect(Token_kind tk)
 {
     DBG_PRINT("%s %s\n", __func__, token_ctx.current->val);
@@ -215,21 +223,6 @@ char *expect(Token_kind tk)
 bool at_eof()
 {
     return token_ctx.current->kind == TK_EOF;
-}
-
-int expect_number()
-{
-    if (token_ctx.current->kind == TK_CONSTINT)
-    {
-        token_ctx.last_line = token_ctx.current->line;
-        token_ctx.last_col  = token_ctx.current->col;
-        int val           = (int)token_ctx.current->ival;
-        token_ctx.current = token_ctx.current->next;
-        return val;
-    }
-    src_error(token_ctx.current->line, token_ctx.current->col,
-              "Expected integer constant, got '%s'", token_ctx.current->val);
-    return 0;
 }
 
 char *expect_ident()
@@ -482,7 +475,6 @@ Token *tokenise(char *p)
         if (*p == '"')
         {
             int tok_line = cur_line, tok_col = cur_col;
-            char *start = p;
             cur_col++; p++;  // skip opening "
             int cap = 64, len = 0;
             char *buf = malloc(cap);

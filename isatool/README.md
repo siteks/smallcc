@@ -17,7 +17,7 @@ instruction generator all work from the definition.
 | `INSTRUCTIONS` | `[(name, format, opcode, operands[, fields])]`. `opcode` is the value of the format's `o` bits, most significant first. `operands` are in assembly order: `'rd'`/`'rx'`/`'ry'` or `(name, kind[, scale])`. An operand's width is the width of the field it binds to. Registers bind to the register letters in order and immediates to the immediate letters in order, unless `fields` (`{operand: letter}`) says otherwise |
 | `PSEUDOS` | `{name: (real, [source operand for each real operand])}` — operand permutations such as `gt` → `lt` swapped, `mov rd, rx` → `or rd, rx, rx`. A pseudo-op may not share a name with an instruction |
 | `INVARIANTS` | `[(expression, message)]` — checked after every instruction; nonzero stops the machine (CPU4: SP and BP word-aligned) |
-| `PRIMITIVES`, `PRIMITIVE_PREFIX`, `PRIMITIVE_C`, `PRIMITIVE_PY` | Functions the semantics may call that are too big for one line (CPU4's float ops), implemented as `<prefix><name>` in a C header and a Python file, both paths from the toolchain root. The generated `exec_gen.h` includes the header, so it needs an include guard, and quoted includes inside it resolve from its own directory |
+| `PRIMITIVES`, `PRIMITIVE_PREFIX`, `PRIMITIVE_C`, `PRIMITIVE_PY` | Functions the semantics may call that are too big for one line (CPU4's float ops, which CPU5 reuses by naming the same files and prefix), implemented as `<prefix><name>` in a C header and a Python file, both paths from the toolchain root. The generated `exec_gen.h` includes the header, so it needs an include guard, and quoted includes inside it resolve from its own directory |
 | `SEMANTICS_PREAMBLE`, `SEMANTICS` | The notation, and `{name: line}` |
 
 Immediate kinds decide how an assembly operand becomes a field value and what
@@ -80,9 +80,10 @@ table, `asm.py` from `model.py`.
    instructions; `python3 tools/rig.py --arch <arch> -n 100` runs them.
    `make rig-quick` runs every ISA present.
 
-The compiler targets CPU4 only; retargeting it is separate work
-(`docs/review-2026-09.md`). The simulators' device models (MMIO, `-cores`,
-`-soc`) are CPU4's and are shared by every ISA.
+The compiler targets CPU4 and CPU5 (`-arch`); what it needs to know about an
+ISA is the `Target` in `target.c`, so a further ISA also needs an entry there.
+The simulators' device models (MMIO, `-cores`, `-soc`) are CPU4's and are
+shared by every ISA.
 
 Known limits: the special registers must be a subset of PC, SP, BP, LR (the
 simulators' state has a fixed place for each), memory is 64 KiB of BRAM plus

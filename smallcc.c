@@ -1,6 +1,5 @@
 
 #include "smallcc.h"
-#include "sx.h"
 #include "lower.h"
 #include "braun.h"
 #include "dom.h"
@@ -289,8 +288,10 @@ static int collect_runtime_files(const char *runtime_dir,
 // STAT(tag, counter, call) resets the counter, runs the call, then emits
 // one line to stderr — only when OPT_STATS is set AND the count is > 0.
 // The tag disambiguates call sites (e.g. "pre" vs "post1" vs "post5").
+static int opt_stats = -1;   // OPT_STATS set in the environment (read once)
 #define STAT(tag, counter, call) do { \
-    if (getenv("OPT_STATS")) { \
+    if (opt_stats < 0) opt_stats = getenv("OPT_STATS") != NULL; \
+    if (opt_stats) { \
         counter = 0; \
         call; \
         if (counter > 0) \
@@ -331,6 +332,19 @@ static void run_post_oos_pipeline(Function *f) {
     if (getenv("DUMP_PRE_IRC")) { fprintf(stderr, "=== PRE-IRC: %s ===\n", f->name); print_function(f, stderr); }
     irc_allocate(f);
     verify_function(f, "irc", VERIFY_POST_IRC);
+}
+
+// Write a batch of static objects (a TU's globals, or one function's static
+// locals) and the string literals interned along with it, and load both into
+// the IR interpreter when one is running. Literals go before a function's
+// static locals and after a TU's globals.
+static void flush_static_data(StaticObj *objs, int strlits_first,
+                              FILE *init_out, FILE *bss_out, IrSim *irsim) {
+    if (strlits_first) emit_pending_strlits(init_out);
+    emit_static_data(objs, init_out, bss_out);
+    if (!strlits_first) emit_pending_strlits(init_out);
+    if (irsim) irsim_populate_globals(irsim, objs);
+    strlit_mark_emitted();
 }
 
 // ---- Functions with their own calling convention ---------------------
@@ -596,6 +610,8 @@ int main(int argc, char **argv)
                     {"leg_f",          OPT_LEG_F},
                     {"leg_g",          OPT_LEG_G},
                     {"leg_h",          OPT_LEG_H},
+                    {"scalar",         OPT_SCALAR},
+                    {"loop",           OPT_LOOP},
                     {NULL, 0}
                 };
                 int found = 0;
@@ -607,8 +623,14 @@ int main(int argc, char **argv)
                         break;
                     }
                 }
-                if (!found)
+                if (!found) {
                     fprintf(stderr, "smallcc: unknown pass name: %s\n", name);
+                    return 1;
+                }
+            }
+            else {
+                fprintf(stderr, "smallcc: unknown option: %s\n", argv[file_start]);
+                return 1;
             }
             file_start++;
         }
@@ -719,7 +741,6 @@ int main(int argc, char **argv)
     FILE *bss_buf  = tmpfile();
     if (!init_buf || !bss_buf) { perror("tmpfile"); return 1; }
 
-    int cpu4_strlit_id = 0;  // monotonically increasing string literal ID across TUs
     for (int tu = 0; tu < tu_count; tu++)
     {
         size_t arena_before = arena.used;
@@ -795,30 +816,15 @@ int main(int argc, char **argv)
         {
             // Nanopass pipeline: Node* → SSA → IRC → CPU4
             // Phase 1: emit global variables and top-level string literals
-            Sx *sx_prog = lower_globals(node, &cpu4_strlit_id);
-            emit_globals(sx_prog, init_buf, bss_buf);
-            if (irsim) irsim_populate_globals(irsim, sx_prog);
+            flush_static_data(lower_globals(node), 0, init_buf, bss_buf, irsim);
             // Phase 2: compile each function directly from Node* to SSA
             Node *decls = (node && node->kind == ND_PROGRAM) ? node->ch[0] : node;
             mark_internal_functions(decls);
             for (Node *d = decls; d; d = d->next) {
                 if (d->kind != ND_DECLARATION || !d->u.declaration.is_func_defn) continue;
-                Function *f = braun_function(d, tu, &cpu4_strlit_id);
-                braun_register_inline_candidate(d, tu);
-                if (irsim) {
-                    // Register function-body string literals and static
-                    // locals with the irsim before braun_emit_strlits
-                    // clears them.
-                    int ns = braun_nstrlits();
-                    for (int _si = 0; _si < ns; _si++) {
-                        char _lbl[32]; const char *_dat; int _len;
-                        braun_get_strlit(_si, _lbl, &_dat, &_len);
-                        irsim_add_strlit(irsim, _lbl, _dat, _len);
-                    }
-                    Sx *sl = braun_static_locals_sx();
-                    if (sl) irsim_populate_globals(irsim, sl);
-                }
-                braun_emit_strlits(init_buf, bss_buf);
+                Function *f = braun_function(d);
+                braun_register_inline_candidate(d);
+                flush_static_data(braun_take_static_locals(), 1, init_buf, bss_buf, irsim);
                 if (f) {
                     if (ssa_out) { fprintf(ssa_out, "=== SSA: %s ===\n", f->name); print_function(f, ssa_out); }
                     split_critical_edges(f);
@@ -832,16 +838,18 @@ int main(int argc, char **argv)
                     if (opt_flags & OPT_FOLD_BR)        STAT("pre", opt_stat_fold_br,  opt_fold_branches(f));
                     if (opt_flags & OPT_DEAD_BLOCKS)    STAT("pre", opt_stat_dead_blk, opt_remove_dead_blocks(f));
                     verify_function(f, "pre-cleanup", VERIFY_PRE_OOS);
-                    if (g_tune.frame_promote) opt_frame_promote(f);
+                    if (g_tune.frame_promote && (opt_flags & OPT_SCALAR)) opt_frame_promote(f);
                     verify_function(f, "frame-promote", VERIFY_PRE_OOS);
                     compute_dominators(f);
                     // Pre-OOS pattern simplification: feed cleaner IR to GVN
                     if (opt_flags & OPT_REDUNDANT_BOOL) opt_redundant_bool(f);
                     if (opt_flags & OPT_NARROW_LOADS)   opt_narrow_loads(f);
-                    STAT("pre",  opt_stat_kb_change, opt_known_bits(f));
-                    STAT("pre",  opt_stat_sext,      opt_sext_idiom(f));
-                    STAT("pre",  opt_stat_bd_change, opt_bitwise_dist(f));
-                    opt_range_check(f);
+                    if (opt_flags & OPT_SCALAR) {
+                        STAT("pre",  opt_stat_kb_change, opt_known_bits(f));
+                        STAT("pre",  opt_stat_sext,      opt_sext_idiom(f));
+                        STAT("pre",  opt_stat_bd_change, opt_bitwise_dist(f));
+                        opt_range_check(f);
+                    }
                     // Re-run the CFG cleanup: R2K's phi-select fold turns
                     // inlined `pred ? 1 : 0` skeletons into convergent
                     // branches that opt_fold_branches can now remove.
@@ -850,19 +858,19 @@ int main(int argc, char **argv)
                     if (opt_flags & OPT_FOLD_BR)     STAT("pre2", opt_stat_fold_br,  opt_fold_branches(f));
                     if (opt_flags & OPT_DEAD_BLOCKS) STAT("pre2", opt_stat_dead_blk, opt_remove_dead_blocks(f));
                     compute_dominators(f);
-                    // R2K-retry probe: re-run known_bits after bitwise_dist to
-                    // measure whether fusing them into a fixpoint would help.
-                    if (getenv("OPT_STATS"))
-                        STAT("r2k-retry", opt_stat_kb_change, opt_known_bits(f));
                     if (opt_flags & OPT_CSE) STAT("pre-cse", opt_stat_cse_alias, opt_pre_oos_cse(f));
                     if (opt_flags & OPT_CSE) opt_load_cse(f);
                     verify_function(f, "pre-simplify+cse", VERIFY_PRE_OOS);
-                    opt_narrow_wrap_range(f);
-                    opt_scalar_promote(f);
-                    opt_addr_iv(f);
-                    opt_lsr(f);
-                    opt_downcount(f);
+                    if (opt_flags & OPT_SCALAR) opt_narrow_wrap_range(f);
+                    if (opt_flags & OPT_LOOP) {
+                        opt_scalar_promote(f);
+                        opt_addr_iv(f);
+                        opt_lsr(f);
+                        opt_downcount(f);
+                    }
                     verify_function(f, "loop-opts", VERIFY_PRE_OOS);
+                    // Frame and scalar promotion add phis after the first split.
+                    if (split_critical_edges(f)) compute_dominators(f);
                     out_of_ssa(f);
                     verify_function(f, "oos", VERIFY_OOS);
                     if (oos_out) { fprintf(oos_out, "=== OOS: %s ===\n", f->name); print_function(f, oos_out); }
@@ -887,11 +895,10 @@ int main(int argc, char **argv)
 
     // Flush deferred globals after all functions.
     //   _globals_start: first byte of all global data (code/data boundary)
-    //   _bss_start: first byte of zero-init data (clearmem range start)
-    //   _bss_end:   one-past-last byte of zero-init data (clearmem range end)
+    //   _bss_start: first byte of zero-init data
+    //   _bss_end:   one-past-last byte of zero-init data
     //   _globals_end: one-past-last byte of all global data
-    // On real hardware the crt0 zero-fills [_bss_start, _bss_end); on the
-    // simulator sim_c treats clearmem as a no-op (memory starts zero anyway).
+    // crt0 zero-fills [_bss_start, _bss_end).
     if (!run_oos && !run_irc) {
         fprintf(out, "    align\n");
         fprintf(out, "_globals_start:\n");

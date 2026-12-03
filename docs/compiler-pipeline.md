@@ -17,13 +17,13 @@ Each representation is exactly what its regime needs.
 
 **Type information is spent at the boundary where it affects code shape.** `Type*` from
 the parse tree flows into Braun SSA construction, where `type_to_valtype()` extracts the
-`ValType` for each value and `make_calldesc()` builds `CallDesc` for each call site.
+`ValType` for each value and `make_calldesc()` builds the `CallDesc` (is the callee variadic) for each call site.
 A small residual `ValType` enum survives into the IR, carrying what the backend needs for
 scalar decisions. `CallDesc` survives through IRC to emission where ABI decisions are made.
 All post-Braun passes are type-unaware.
 
 **Incremental testability.** Each stage is independently runnable: `-ssa` dumps Braun
-output; `DUMP_IR=1` dumps post-OOS and post-IRC IR.
+output; `-oos` and `-irc` dump the post-OOS and post-IRC IR (`DUMP_IR=1` prints the latter to stderr).
 
 ---
 
@@ -32,10 +32,10 @@ output; `DUMP_IR=1` dumps post-OOS and post-IRC IR.
 ```
 Node* parse tree  (output of resolve_symbols / derive_types / insert_coercions)
   │
-  ├─ lower_globals()        lower.c      Node* → Sexp AST (data section only)
-  │   └─ global variables and pre-function string literals → gvar/strlit sexp nodes
+  ├─ lower_globals()        lower.c      the TU's globals → StaticObj list, laid out by type
+  │   └─ string literals in initialisers are interned in the one table (strlit_label)
   │
-  ├─ emit_globals()         emit.c       data section: gvars + string literals
+  ├─ flush_static_data()    smallcc.c    emit_static_data() + emit_pending_strlits() (emit.c)
   │
   └─ per function:
       ├─ braun_function()   braun.c      Node* → SSA IR directly (Braun 2013)
@@ -43,12 +43,12 @@ Node* parse tree  (output of resolve_symbols / derive_types / insert_coercions)
       │   ├─ derives ValType via type_to_valtype(); builds CallDesc via make_calldesc()
       │   ├─ handles all statement kinds natively (if/for/while/do/switch/goto/label)
       │   ├─ handles ++/-- with correct pre/post semantics and pointer stride scaling
-      │   └─ accumulates function-body string literals and static locals
-      │       (flushed to data section via braun_emit_strlits() after each function)
+      │   └─ interns string literals (strlit_label) and lays out static locals
+      │       (braun_take_static_locals(); written by flush_static_data() after each function)
       │
       │  ── Pre-OOS cleanup (CFG-structural, before dominators) ────────────────
       │
-      ├─ split_critical_edges() ssa.c    structural prerequisite for OOS
+      ├─ split_critical_edges() oos.c    structural prerequisite for OOS (run again just before it)
       ├─ opt_fold_branches()  opt.c      R2A: fold IK_BR with VAL_CONST condition → IK_JMP
       ├─ opt_remove_dead_blocks() opt.c  R2B: remove blocks with npreds==0 (iterates to fixpoint)
       │
@@ -68,6 +68,7 @@ Node* parse tree  (output of resolve_symbols / derive_types / insert_coercions)
       ├─ opt_lsr()            opt.c      loop strength reduction (iv*invariant → ADD chain)
       ├─ opt_downcount()      opt.c      counted loops w/ trip-count-only IV → countdown (dbnz)
       │
+      ├─ split_critical_edges() oos.c    again: the passes above add phis; recompute dominators if any edge was split
       ├─ out_of_ssa()       oos.c        eliminate φ-nodes (Boissinot 2009 parallel copies)
       │
       │  ── Post-OOS passes (run_post_oos_pipeline, profile-parameterised) ──────
@@ -85,12 +86,12 @@ Node* parse tree  (output of resolve_symbols / derive_types / insert_coercions)
       │   ├─ Pass A: pre-color IK_PARAM landing values (r1/r2/r3)
       │   ├─ Pass B: insert pre-colored IK_COPY for call args (r1/r2/r3) and IK_ICALL fp (r0)
       │   ├─ Pass B2: attach IRC-allocated scratch def to IK_MEMCPY
-      │   ├─ Pass C: lower IK_NEG/IK_NOT → IK_SUB(0,src)/IK_EQ(src,0) + explicit IK_CONST(0)
-      │   ├─ Pass D: lower IK_ZEXT/IK_TRUNC → IK_CONST(mask) + IK_AND
+      │   ├─ Pass C: lower float IK_NEG → IK_FSUB(0,src), IK_NOT → IK_EQ(src,0), with an explicit IK_CONST(0)
+      │   ├─ Pass D: lower IK_TRUNC → IK_CONST(mask) + IK_AND
       │   │           fast-path: TRUNC(VAL_CONST(k)) → IK_CONST(k & 0xff) for 8-bit truncation
       │   ├─ Pass E: AND-chain constant folding — AND(AND(x,c1),c2) → AND(x,c1&c2);
       │   │           also looks through type-coercing IK_COPY chains
-      │   ├─ Pass F: materialize VAL_CONST operands outside F0b range (|k| > 255); also run first in the post-OOS pipeline
+      │   ├─ Pass F: materialize VAL_CONST operands emission has no immediate form for; also run first in the post-OOS pipeline
       │   ├─ Pass G: frame-slot and pointer-offset access folding (lea+lll → F2 ll; p+k → F3c offset)
       │   └─ Pass H: frame-slot store→load forwarding, dead private stores
       │
@@ -107,8 +108,8 @@ Node* parse tree  (output of resolve_symbols / derive_types / insert_coercions)
                                          P19: general F0b immediate ALU (cmp/div/mod/or/xor)
 ```
 
-**Regime 1 (Sexp tree) optimisation passes are not implemented.** The pipeline goes
-directly from lowering to Braun SSA construction. Constant folding, strength reduction,
+**There is no tree-level optimisation pass.** The pipeline goes
+directly from the typed parse tree to Braun SSA construction. Constant folding, strength reduction,
 and algebraic simplification run during Braun SSA construction in `emit_binop` (R2C/R1B).
 
 **Pre-OOS passes** run on true SSA form (phis still present) between `compute_dominators`
@@ -136,7 +137,7 @@ cleanup — OOS cannot introduce new const-condition branches or unreachable blo
 | `-ssa file` | Braun SSA IR for each function, written to `file` after `braun_function` |
 | `-oos file` | Post-OOS IR for each function, written to `file` after `out_of_ssa` |
 | `-irc file` | Post-IRC IR for each function, written to `file` after `irc_allocate` |
-| `DUMP_IR=1` env var | Post-OOS IR and post-IRC IR for each function, printed to stderr |
+| `DUMP_IR=1` env var | Post-IRC IR for each function, printed to stderr |
 
 ---
 
@@ -178,11 +179,7 @@ Used for:
 
 ```c
 typedef struct {
-    Type    *return_type;
-    int      nparams;
-    Type   **param_types;
-    bool     is_variadic;
-    bool     hidden_sret;  // struct-return flag (set but unused — see abi.md §4.4)
+    bool     is_variadic;  // every argument goes on the stack
 } CallDesc;
 ```
 
@@ -193,23 +190,24 @@ Built inline in `braun.c` via `make_calldesc(fn_type)` at each call site. Attach
 
 ## Global Lowering Pass (`lower.c`)
 
-**Entry:** `lower_globals(Node *root, int tu_index, int *strlit_id) → Sx*`
+**Entries:** `lower_globals(Node *root) → StaticObj*` (the globals of one TU, in
+declaration order) and `lower_static_data(label, type, init) → StaticObj*` (one
+object; `braun.c` uses it for static locals).
 
-`strlit_id` is a persistent counter threaded across TUs to give string literals
-monotonically increasing unique IDs (`_l0`, `_l1`, …) without collisions.
+**Output:** a list of `StaticObj`: a label, a size, a `bss` flag (all zero, placed
+in BSS, no items written) and `StaticItem`s in address order. An item is a value of
+1, 2 or 4 bytes, padding, or the address of a label (4 bytes). Every static
+initialiser is laid out by its type here. `emit_static_data` (emit.c) writes the list
+and `irsim_populate_globals` (irsim.c) loads it into the IR interpreter. Function
+bodies are compiled directly by `braun_function()`.
 
-**Output:** A `(program ...)` sexp whose children are `gvar` and `strlit` nodes for the
-data section only. Function bodies are compiled directly by `braun_function()`.
+### String literals
 
-### Sexp nodes produced
-
-| Node | Shape | Notes |
-|------|-------|-------|
-| `gvar` | `(gvar "label" size init_bytes...)` | global variable |
-| `strlit` | `(strlit "_lN" bytes...)` | top-level string literal (in global initializers) |
-
-String literals that appear inside function bodies are accumulated separately by
-`braun.c` and flushed via `braun_emit_strlits()` after each function is compiled.
+There is one string-literal table, in `lower.c`. `strlit_label(data, len)` interns a
+literal and returns its label `_lN`, where N is its index in the table; identical
+literals share one label across functions and TUs. Literals interned since the last
+`strlit_mark_emitted()` are pending (`strlit_pending_first()` .. `strlit_count()-1`,
+read with `strlit_get`); `emit_pending_strlits` writes them.
 
 ### Struct-returning functions
 
@@ -222,14 +220,12 @@ Functions returning struct types do **not** use a hidden sret parameter
   or push: struct assignment memcpys right away; struct arguments memcpy
   into the caller-owned §4.3 temp (`copy_struct_arg`); member access loads
   directly.
-- `CallDesc.hidden_sret` is still set by `make_calldesc` but no pipeline
-  stage consumes it (vestige of an earlier design).
 
 ---
 
 ## Braun SSA Construction (`braun.c`)
 
-**Entry:** `braun_function(Node *func_decl, int tu_index, int *strlit_id) → Function*`
+**Entry:** `braun_function(Node *func_decl) → Function*`
 
 **Algorithm:** Braun et al. 2013. `write_var(b, sym, val)` / `read_var(b, sym)` /
 `read_var_recursive` / `seal_block` / `try_remove_trivial_phi`.
@@ -246,7 +242,7 @@ and attached to `Inst.calldesc` at each call site.
 | Node kind | IR emitted |
 |-----------|-----------|
 | `ND_LITERAL` (int/float) | `IK_CONST dst, v` |
-| `ND_LITERAL` (string) | `IK_GADDR dst, "_lN"` + strlit accumulated |
+| `ND_LITERAL` (string) | `IK_GADDR dst, "_lN"`, the label from `strlit_label` |
 | `ND_IDENT` (local/param) | `read_var(b, sym)` |
 | `ND_IDENT` (addr-taken local) | `IK_ADDR + IK_LOAD` |
 | `ND_IDENT` (global) | `IK_GADDR + IK_LOAD` |
@@ -263,7 +259,7 @@ and attached to `Inst.calldesc` at each call site.
 | `ND_ASSIGN` (scalar) | `write_var` or `IK_STORE` (for addr-taken / global) |
 | `ND_ASSIGN` (struct) | `IK_MEMCPY` |
 | `ND_COMPOUND_ASSIGN` | read-modify-write via `cg_rmw` |
-| `ND_CAST` | `IK_SEXT8` / `IK_SEXT16` / `IK_ZEXT` / `IK_TRUNC` / `IK_ITOF` / `IK_FTOI` |
+| `ND_CAST` | `IK_SEXT8` / `IK_SEXT16` / `IK_TRUNC` / `IK_ITOF` / `IK_FTOI` |
 | `ND_MEMBER "." / "->"` | `IK_LOAD` at computed byte offset |
 | `ND_TERNARY` | `IK_BR` + merge block |
 | `ND_VA_START` | `IK_ADDR` + `IK_ADD` → write ap |
@@ -296,15 +292,18 @@ pre-colors them to r1–r3. Stack params (4th and beyond) are emitted as `IK_LOA
 bp-relative frame slots. Address-taken register params are additionally homed to a frame
 slot via `IK_ADDR + IK_STORE`; subsequent reads come from memory, not an SSA value.
 
-**String literals and static locals** in function bodies are accumulated into internal
-lists and flushed to the data section via `braun_emit_strlits(out)` after each function.
+**String literals and static locals** in function bodies: a literal is interned with
+`strlit_label` (lower.c), a static local is laid out with `lower_static_data` when its
+declaration is compiled. After each function the driver takes the static locals
+(`braun_take_static_locals()`) and writes them, with the literals interned since the
+last flush, through `flush_static_data()`.
 
 **Inlining:** After each function is compiled, `braun_register_inline_candidate`
 qualifies it as an inline candidate if it is small (≤ 80 body nodes, ≤ 10
 straight-line statements plus, for a non-void function, a final `return expr;`),
 has at most 6 parameters (they bind by `write_var`, so the 3-register ABI limit
-does not apply), is non-recursive, takes no addresses of locals/params, and
-contains no control-flow statements. Void functions qualify (an optional bare
+does not apply), is non-recursive, takes no addresses of locals/params, has no
+volatile local, and contains no control-flow statements. Void functions qualify (an optional bare
 `return;` may end the body) and inline as a statement sequence with no result;
 this is what makes out-param vector helpers free. Calls to
 registered candidates from later functions are expanded inline during Braun
@@ -317,7 +316,8 @@ running the whole body through `cg_stmt` with `return` redirected to a
 continuation block, and their memory-resident locals get frame slots in the
 caller (`local_bpoff`). Struct-returning functions and straight-line
 bodies with struct locals inline the same way (with `inline_cf_nodes = 0`
-too). Arguments are all evaluated before any parameter is bound, since an
+too), and so does a function with a volatile local, which needs that caller
+frame slot. Arguments are all evaluated before any parameter is bound, since an
 argument may itself inline the same function. See docs/optimization-passes.md.
 
 ### R2C — Algebraic simplification (in `emit_binop`)
@@ -380,6 +380,12 @@ For each `IK_PHI v = phi(v1@B1, v2@B2, ...)`:
 - Insert `IK_COPY v ← vi` at end of each predecessor `Bi` (before terminator)
 - Detect swap cycles (where copies on one edge form a permutation); break with a temp
 
+The copies go at the end of the predecessor, so no predecessor of a phi block may have
+another successor. `split_critical_edges(f)` (oos.c, returns the number of edges split)
+guarantees that: the driver calls it after `braun_function` and again just before
+`out_of_ssa`, because the passes in between (frame and scalar promotion) add phis.
+`out_of_ssa` stops with an internal error if it still finds such an edge.
+
 After insertion: all `IK_PHI` instructions are removed.
 
 ---
@@ -422,7 +428,7 @@ overview above and `optimization-passes.md` for details.
 | Compare (unsigned) | `IK_ULT IK_ULE` |
 | Float ALU | `IK_FADD IK_FSUB IK_FMUL IK_FDIV` |
 | Float compare | `IK_FLT IK_FLE IK_FEQ IK_FNE` |
-| Conversions | `IK_ITOF IK_FTOI IK_SEXT8 IK_SEXT16 IK_ZEXT IK_TRUNC` |
+| Conversions | `IK_ITOF IK_FTOI IK_SEXT8 IK_SEXT16 IK_TRUNC` |
 | Memory | `IK_LOAD IK_STORE IK_ADDR IK_GADDR IK_MEMCPY` |
 | Calls | `IK_CALL IK_ICALL IK_PUTCHAR` |
 | Control flow | `IK_BR IK_JMP IK_SWITCH IK_RET` |
@@ -531,21 +537,21 @@ second struct parameter's incoming pointer.
 ### Pass C — Lower IK_NEG / IK_NOT
 
 Lowers unary ops that need an implicit zero register into explicit two-operand forms:
-- `IK_NEG src` → `IK_CONST(0)` + `IK_SUB(0, src)` (integer) or `IK_FSUB(0, src)` (float)
+- float `IK_NEG src` → `IK_CONST(0)` + `IK_FSUB(0, src)`; integer `IK_NEG` is kept and emits as the native `neg rd`
 - `IK_NOT src` → `IK_CONST(0)` + `IK_EQ(src, 0)`
 
 The explicit `IK_CONST(0)` gives IRC a proper virtual register for the zero value instead of
 relying on emit.c to borrow a scratch register.
 
-### Pass D — Lower IK_ZEXT / IK_TRUNC
+### Pass D — Lower IK_TRUNC
 
-Replaces zero-extension and truncation with an explicit mask-and:
-`IK_ZEXT`/`IK_TRUNC src` → `IK_CONST(mask)` + `IK_AND(src, mask)`.
+Replaces truncation (which is also how a zero-extension is expressed) with an explicit mask-and:
+`IK_TRUNC src` → `IK_CONST(mask)` + `IK_AND(src, mask)`.
 `mask` is `0xff` for 8-bit and `0xffff` for 16-bit. 32-bit cases (mask_size ≥ 4) are
 skipped — no masking is needed. The explicit `IK_CONST(mask)` lets IRC allocate a physical
 register for the mask rather than emitting pushr/popr scratch sequences in emit.c.
 
-**Fast path (constant source):** When the source of `IK_ZEXT`/`IK_TRUNC` is a constant
+**Fast path (constant source):** When the source of `IK_TRUNC` is a constant
 (either `VAL_CONST` or a `VAL_INST` defined by `IK_CONST`), the instruction is folded
 directly to `IK_CONST(k & mask)` without creating a mask value. Covers both 8-bit
 (`mask = 0xff`) and 16-bit (`mask = 0xffff`) cases. This avoids adding a register to the
@@ -747,7 +753,8 @@ instructions removed (marked `is_dead`). Spill loads/stores inserted.
 ## Emission (`emit.c`)
 
 **Entries:**
-- `emit_globals(Sx *program, FILE *out)` — data section: `gvar` and `strlit` nodes
+- `emit_static_data(const StaticObj *objs, FILE *init_out, FILE *bss_out)` — data section: one batch of static objects (initialised ones to `init_out`, zero-filled ones to `bss_out`)
+- `emit_pending_strlits(FILE *out)` — the string literals interned since the last flush
 - `emit_function(Function *f, FILE *out)` — text section: CPU4 assembly for one function
 
 ### Data section
@@ -757,17 +764,10 @@ Global variables: `_label: word/long/byte initial_value` (or `allocb N` for zero
 
 ### Frame layout
 
-```
-bp+8+2*(n-1)   param n (last)
-    ...
-bp+8           param 0 (first)
-bp+4           return address
-bp+0           saved bp          ← enter sets bp here
-               spill slots       (frame_size bytes; aligned to 4-byte boundary)
-bp-(frame+4)   callee-saved r4 (if used)
-    ...        callee-saved r5/r6/r7 (if used)
-sp             (sp = bp − (frame + callee_frame))
-```
+The frame diagram is in [abi.md §3](abi.md#3-stack-and-frame-layout): stack
+arguments in 4-byte slots from `bp+4`, the packed `(lr<<16)|bp` word at `bp+0`,
+locals and spill slots below it (`frame_size` bytes, rounded up to 4), then the
+used callee-saved registers, with `sp = bp − (frame + callee_frame)`.
 
 `enter N` is emitted with N = `frame + callee_frame`, where `frame` is
 `Function.frame_size` rounded up to 4-byte alignment and `callee_frame` is 4 bytes per
@@ -869,7 +869,7 @@ Replaces a comparison instruction immediately followed by `IK_BR` using that com
 result (with `use_count == 1`) by a single F3c branch instruction.
 
 A pre-pass over all blocks marks fuseable pairs by recording `(mnemonic, op0, op1)` in
-a per-block side table. During emission, the comparison is suppressed and the `IK_BR` emits
+a per-block side table (`BranchFuse`, whose `enum FuseKind` says which fused form applies). During emission, the comparison is suppressed and the `IK_BR` emits
 `bcc ra, rb, T_label` (3 bytes) instead of the unfused `cmp_instr; jnz rd, T; j F` (8 bytes).
 P1 (branch-to-next) still applies to the `j F` part after fusion.
 
@@ -966,15 +966,15 @@ See **@docs/optimization-passes.md** for the full catalog with dependencies and 
 
 | Pass | File | Notes |
 |------|------|-------|
-| lowering | `lower.c` | Node* → Sexp; globals + string literals for data section |
-| emit_globals | `emit.c` | Data section emission |
+| lowering | `lower.c` | Static objects laid out by type (`StaticObj`); the string-literal table |
+| emit_static_data, emit_pending_strlits | `emit.c` | Data section emission |
 | Braun SSA | `braun.c` | Braun 2013; for/do/while/goto native; call landing+copy |
 | R2C algebraic simplification | `braun.c` | In `emit_binop`: const-fold, identity/zero rules, strength reduction |
 | R1B dead branch in braun | `braun.c` | Const-condition if/while/for short-circuits at construction time |
 | dominator tree | `dom.c` | Cooper 2001; loop_depth |
 | R2G redundant bool (pre-OOS) | `opt.c` | Eliminate NE(cmp, 0) → cmp |
 | R2H narrow loads (pre-OOS) | `opt.c` | AND(LOAD(2), 0xFF) → LOAD(1) |
-| R2K known bits (pre-OOS) | `opt.c` | Eliminate redundant AND/TRUNC/ZEXT via forward analysis |
+| R2K known bits (pre-OOS) | `opt.c` | Eliminate redundant AND/TRUNC via forward analysis |
 | sign-extension idiom (pre-OOS) | `opt.c` | `opt_sext_idiom`: a conditional OR of the sign mask on a value known to fit k+1 bits → shifts |
 | R2L bitwise dist (pre-OOS) | `opt.c` | OP(AND(a,c),AND(b,c)) → AND(OP(a,b),c) |
 | pre-OOS GVN | `opt.c` | Dominator-tree CSE on true SSA form (relaxed cross-block) |
@@ -993,8 +993,8 @@ See **@docs/optimization-passes.md** for the full catalog with dependencies and 
 | R2J loop unrolling | `opt.c` | MVE self-loop unrolling |
 | legalize Pass A | `legalize.c` | Pre-color IK_PARAM → r1/r2/r3 |
 | legalize Pass B | `legalize.c` | Insert pre-colored IK_COPY for call args and IK_ICALL fp |
-| legalize Pass C | `legalize.c` | Lower IK_NEG/IK_NOT → explicit IK_CONST(0) + IK_SUB/IK_EQ |
-| legalize Pass D | `legalize.c` | Lower IK_ZEXT/IK_TRUNC → IK_CONST(mask) + IK_AND |
+| legalize Pass C | `legalize.c` | Lower float IK_NEG and IK_NOT → explicit IK_CONST(0) + IK_FSUB/IK_EQ |
+| legalize Pass D | `legalize.c` | Lower IK_TRUNC → IK_CONST(mask) + IK_AND |
 | legalize Pass E | `legalize.c` | AND-chain constant folding |
 | legalize Pass F | `legalize.c` | Materialize large VAL_CONST operands |
 | IRC | `alloc.c` | Appel & George 1996; K=8; phantom-node ABI; George coalescing; spill support |
@@ -1004,9 +1004,9 @@ See **@docs/optimization-passes.md** for the full catalog with dependencies and 
 
 ## What Is Deliberately Absent
 
-**Regime 1 (sexp-tree) passes.** Constant folding, CSE, strength reduction as tree
-rewrites. The current regime-1 optimisations (R2C, R1B) run during Braun construction
-rather than as a separate tree pass; no sexp-level pass infrastructure exists.
+**Tree-level passes.** Constant folding, CSE, strength reduction as tree
+rewrites. The construction-time optimisations (R2C, R1B) run during Braun construction;
+no tree-level pass infrastructure exists.
 
 **SCCP.** Sparse conditional constant propagation. The current approach uses
 construction-time folding (R2C) and post-OOS branch folding (R2A) which covers the
@@ -1034,12 +1034,11 @@ machine is 2.8% slower as a table, hence CPU5's `jt_min_cases` of 8.)
 
 | File | Role |
 |------|------|
-| `sx.h` / `sx.c` | Sexp AST types + constructors (data-section interchange only) |
-| `lower.h` / `lower.c` | Global lowering: Node* → `gvar`/`strlit` sexp for data section |
+| `lower.h` / `lower.c` | Static data: `StaticObj` layout of globals and static locals by type; the string-literal table |
 | `ssa.h` / `ssa.c` | SSA IR types + constructors + printer |
 | `braun.h` / `braun.c` | Braun SSA construction directly from Node* AST |
 | `dom.h` / `dom.c` | Dominator tree + loop depth |
-| `oos.h` / `oos.c` | Out-of-SSA (Boissinot) |
+| `oos.h` / `oos.c` | Critical-edge splitting; out-of-SSA (Boissinot) |
 | `opt.h` / `opt.c` | Post-OOS + pre-OOS optimisation passes |
 | `legalize.h` / `legalize.c` | ISA/ABI legalization: Passes A–F |
 | `alloc.h` / `alloc.c` | Liveness + IRC |
@@ -1048,12 +1047,10 @@ machine is 2.8% slower as a table, hence CPU5's `jt_min_cases` of 8.)
 **Variable identity:** Braun variable maps are keyed on `Symbol*` directly. No
 alpha-renaming is needed — each `Symbol*` is already unique within the compilation.
 
-**String literal IDs:** `int *strlit_id` is threaded through `lower_globals` and
-`braun_function` across all TUs and persists in `smallcc.c` as `cpu4_strlit_id`. This
-ensures `_l0`, `_l1`, … are globally unique across all TUs and lib files. Top-level
-string literals (in global initializers) are handled by `lower_globals`; function-body
-string literals are accumulated by `braun.c` and flushed via `braun_emit_strlits(out)`
-after each function is compiled.
+**String literal IDs:** the table in `lower.c` (`strlit_label`) lives for the whole
+compile, so `_l0`, `_l1`, … are unique across all TUs and lib files. The driver's
+`flush_static_data()` writes each batch of static objects (a TU's globals, or one
+function's static locals) together with the literals interned since the previous flush.
 
 **Block labels in emission:** `_{funcname}_BN` prefix avoids cross-function label
 collisions when multiple functions are emitted to the same assembly file.

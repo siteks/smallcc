@@ -19,7 +19,7 @@ This document explains how `smallcc` is structured, how its compilation pipeline
   └───────────────────┬─────────────────────────────┬───────────────────┘
                       │ globals & static data       │ function ASTs
                       ▼                             ▼
-             lower.c → sx.c                  braun.c (Node* → SSA)
+             lower.c (StaticObj)             braun.c (Node* → SSA)
              (data section)                  + AST inlining + folding
                       │                             │
                       │                             ▼
@@ -40,7 +40,7 @@ This document explains how `smallcc` is structured, how its compilation pipeline
                       │              physical reg assignment, spills, DCE
                       │                             │
                       ▼                             ▼
-             emit_globals()                  emit_function()  [emit.c]
+             emit_static_data()              emit_function()  [emit.c]
              (RODATA + BSS)                  peepholes, fusion, layout fixpoint
                       └──────────────┬──────────────┘
                                      ▼
@@ -54,7 +54,7 @@ This document explains how `smallcc` is structured, how its compilation pipeline
 |---|---|---|
 | **Driver & memory** | `smallcc.c`, `smallcc.h` | CLI flags, chunked bump-pointer arena, header-driven library TU discovery, per-TU compilation loop, cross-TU `harvest_globals()`, IPRA internal-function scan |
 | **Frontend** | `preprocess.c`, `tokeniser.c`, `parser.c`, `types.c`, `const.c` | Macro expansion & `#include`, lexing, recursive-descent parsing, symbol/type tables, structural type interning, implicit coercions, unified constant-expression evaluation |
-| **Data lowering** | `lower.c`, `sx.c` | Type-directed static initializer layout into S-expression interchange (`gvar`/`strlit`) for `emit_globals` and `irsim` |
+| **Data lowering** | `lower.c` | Type-directed static initializer layout into `StaticObj` lists (globals and static locals) and the one string-literal table (`strlit_label`), consumed by `emit_static_data`/`emit_pending_strlits` and `irsim_populate_globals` |
 | **SSA IR & verifier** | `ssa.h`, `ssa.c`, `verify.c`, `dom.c` | IR structs (`Function`, `Block`, `Inst`, `Value`), IR printer, phase-aware invariant verifier (`IR_VERIFY=1`), Cooper dominator tree & loop depth |
 | **SSA construction** | `braun.c` | Direct AST → SSA construction (Braun et al. 2013), AST-level inlining, local algebraic folding, switch jump-table policy, parameter landing |
 | **Middle-end** | `opt.c`, `opt.h`, `oos.c` | Pre-OOS and post-OOS optimization passes, Boissinot out-of-SSA φ-elimination |
@@ -86,7 +86,7 @@ Multi-file compilation works in-process:
 
 Once past the frontend, the AST and C `Type*` system are mostly discarded. Only two type concepts survive:
 - **`ValType`**: `VT_VOID`, `VT_I8`, `VT_I16`, `VT_I32`, `VT_U8`, `VT_U16`, `VT_U32`, `VT_PTR`, `VT_F32`.
-- **`CallDesc`**: attached to `IK_CALL`/`IK_ICALL` for variadic detection, parameter types, and struct-return (`hidden_sret`).
+- **`CallDesc`**: attached to `IK_CALL`/`IK_ICALL`; it holds one fact, whether the callee is variadic.
 
 Every instruction (`Inst`) lives in a doubly-linked list inside a `Block`, produces at most one `Value` (`dst`), and takes a dynamic array of `Value*` operands (`ops[0..nops-1]`). `Value` carries:
 - `kind`: `VAL_CONST`, `VAL_INST`, or `VAL_UNDEF`
@@ -108,7 +108,7 @@ Every instruction (`Inst`) lives in a doubly-linked list inside a `Block`, produ
 ### 2.5 Pre-OOS SSA Optimization Pipeline (`dom.c`, `opt.c`)
 
 Immediately after `braun_function()`:
-1. `split_critical_edges()` + `recount_uses()` establish clean CFG and exact use counts.
+1. `split_critical_edges()` + `recount_uses()` establish clean CFG and exact use counts. (`split_critical_edges()` runs again just before `out_of_ssa()`, since frame and scalar promotion add phis.)
 2. **CFG cleanup:** `opt_fold_branches` (constant `IK_BR` → `IK_JMP`) and `opt_remove_dead_blocks`.
 3. **Scalar replacement (`opt_frame_promote`):** Promotes 4-byte fields of non-escaping local structs/aggregates into SSA values.
 4. **Dominators (`compute_dominators`):** Cooper-Harvey-Kennedy iterative dominator tree + DFS pre/post numbers for O(1) dominance queries + loop depth.
@@ -133,6 +133,7 @@ Immediately after `braun_function()`:
 `out_of_ssa()` converts SSA back into virtual-register form using Boissinot et al. (2009):
 - Inserts parallel `IK_COPY` instructions at the end of predecessor blocks for each `IK_PHI`.
 - Detects and breaks copy cycles (swaps) using a fresh temporary `Value`.
+- Requires that no predecessor of a phi block has a second successor (`split_critical_edges`); it stops with an internal error otherwise.
 - Eliminates all `IK_PHI` nodes. After this point, a `Value` may have multiple defining `IK_COPY` sites (a web), and the pipeline enters the post-OOS regime.
 
 ### 2.7 Post-OOS Pipeline & Legalization (`opt.c`, `legalize.c`)
@@ -144,8 +145,8 @@ Immediately after `braun_function()`:
    - **Pass A:** Pre-colors `IK_PARAM` landing values to `g_target->arg_regs[0..n_arg_regs-1]`.
    - **Pass B:** Inserts pre-colored `IK_COPY` instructions for non-variadic call arguments (and `g_target->ret_reg` for `IK_ICALL` targets).
    - **Pass B2:** Attaches a scratch `dst` value to `IK_MEMCPY` so IRC allocates its data-move register.
-   - **Pass C:** Lowers float `IK_NEG` (`0.0f - x`) and `IK_NOT` (`x ^ -1`). Integer `IK_NEG` is kept for the native `neg` instruction.
-   - **Pass D:** Lowers `IK_ZEXT` / `IK_TRUNC` into shifts/masks.
+   - **Pass C:** Lowers float `IK_NEG` (`0.0f - x`) and `IK_NOT` (`x == 0`). Integer `IK_NEG` is kept for the native `neg` instruction.
+   - **Pass D:** Lowers `IK_TRUNC` into an `IK_AND` with a mask constant.
    - **Pass E:** Folds `AND`-chains with constants.
    - **Pass G:** Folds `IK_ADDR` + `IK_LOAD`/`IK_STORE` into direct `bp`-relative accesses (and, when the target has `ldl`/`stl`, direct global loads/stores).
    - **Pass H:** Store-to-load forwarding and dead private store elimination on non-escaping frame slots.
@@ -247,7 +248,7 @@ Porting an ISA with different mnemonics, calling conventions, or hardware constr
 
 1. **Emitter separation (`emit.c`):**
    `emit.c` currently embeds CPU4/CPU5 mnemonics directly. For a non-CPU4 ISA, either:
-   - Introduce a second emitter file (`emit_<arch>.c`) behind a `Target` callback (`g_target->emit_function`, `emit_globals`), reusing the target-neutral pre-passes (`reorder_blocks`, `sink_consts`), **or**
+   - Introduce a second emitter file (`emit_<arch>.c`) behind a `Target` callback (`g_target->emit_function`, `emit_static_data`), reusing the target-neutral pre-passes (`reorder_blocks`, `sink_consts`), **or**
    - Refactor `emit.c` into a table-driven selector (`AluForm[]` / `BranchForm[]`) plus per-target hooks (`emit_const`, `emit_symaddr`, `emit_prologue`, `emit_epilogue`, `emit_call`, `emit_switch`, `emit_memcpy`).
    For a very different ISA (e.g. RISC-V RV32IM), a dedicated `emit_rv32.c` is usually cleaner and simpler than forcing two unrelated mnemonic families through one table.
 

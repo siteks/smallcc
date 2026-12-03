@@ -25,32 +25,34 @@ hardware cycle count exactly. Consequences for every pass and peephole:
 
 ```
 braun_function()             R1B, R2C  (construction-time, always on)
-split_critical_edges()       structural prerequisite
+split_critical_edges()       structural prerequisite (first of two calls)
 
 ── Pre-OOS cleanup (CFG-structural, no phis/copies needed) ────────
 
 opt_fold_branches()          R2A   OPT_FOLD_BR
 opt_remove_dead_blocks()     R2B   OPT_DEAD_BLOCKS
+opt_frame_promote()                OPT_SCALAR and -Oparam frame_promote
 compute_dominators()         structural prerequisite
 
 ── Pre-OOS passes (true SSA form, phis present) ───────────────────
 
-opt_frame_promote()                (frame_promote)
 opt_redundant_bool()         R2G   OPT_REDUNDANT_BOOL
 opt_narrow_loads()           R2H   OPT_NARROW_LOADS
-opt_known_bits()             R2K   (always on)
-opt_sext_idiom()                   (always on) sign extension written as a conditional OR
-opt_bitwise_dist()           R2L   (always on)
-opt_range_check()                  (always on)
+opt_known_bits()             R2K   OPT_SCALAR
+opt_sext_idiom()                   OPT_SCALAR  sign extension written as a conditional OR
+opt_bitwise_dist()           R2L   OPT_SCALAR
+opt_range_check()                  OPT_SCALAR
 opt_fold_branches()          R2A   re-run: R2K's phi-select fold exposes
 opt_remove_dead_blocks()     R2B   convergent branches; dominators recomputed
 opt_pre_oos_cse()            GVN   OPT_CSE
 opt_load_cse()                     OPT_CSE (dominating-load reuse)
-opt_narrow_wrap_range()             (always on)
-opt_scalar_promote()                (always on)
-opt_addr_iv()                       (always on)
-opt_lsr()                           (always on)
-opt_downcount()                     (always on)
+opt_narrow_wrap_range()            OPT_SCALAR
+opt_scalar_promote()               OPT_LOOP
+opt_addr_iv()                      OPT_LOOP
+opt_lsr()                          OPT_LOOP
+opt_downcount()                    OPT_LOOP
+split_critical_edges()       second call: frame and scalar promotion add phis;
+                             dominators recomputed if any edge was split
 
 ── Phi elimination ────────────────────────────────────────────────
 
@@ -77,7 +79,7 @@ legalize_function()
   Pass B: pre-color call args           always on (ABI correctness)
   Pass B2: IK_MEMCPY scratch def        always on (correctness: emit.c copy-loop scratch)
   Pass C: lower NEG/NOT                 always on (emit.c has no fallback)
-  Pass D: lower ZEXT/TRUNC             always on (emit.c has no fallback)
+  Pass D: lower TRUNC                   always on (emit.c has no fallback)
   Pass E: AND-chain fold       LEG_E   OPT_LEG_E
   Pass F: materialize consts   LEG_F   OPT_LEG_F   (second run; catches anything created since)
   Pass G: frame-slot access    LEG_G   OPT_LEG_G   (IK_ADDR[+k] + load/store → bp-relative F2 form;
@@ -130,18 +132,18 @@ detection and accumulator promotion.
 | R2B | `OPT_DEAD_BLOCKS` | `opt_remove_dead_blocks` | Remove zero-predecessor blocks |
 | R2G | `OPT_REDUNDANT_BOOL` | `opt_redundant_bool` | Eliminate `NE(cmp, 0)` → `cmp` |
 | R2H | `OPT_NARROW_LOADS` | `opt_narrow_loads` | `AND(LOAD(2), 0xFF)` → `LOAD(1)` |
-| R2K | — | `opt_known_bits` | Known-bits: eliminate redundant AND/TRUNC/ZEXT |
-| R2L | — | `opt_bitwise_dist` | `OP(AND(a,c),AND(b,c))` → `AND(OP(a,b),c)` |
-| — | — | `opt_sext_idiom` | `x \| ((x & 2^k) ? -2^(k+1) : 0)` and `if (x & 2^k) x \|= -2^(k+1)`, with x known to fit k+1 bits → `sext(x, k+1)` as `shl`+`shr` (one `shrsli` when x is `y >> (31-k)`); the diamond is left empty for R2A. mini-rv32ima boot -5.5% (an RV32 I-type immediate goes from 5-6 instructions and a branch to 1) |
+| R2K | `OPT_SCALAR` | `opt_known_bits` | Known-bits: eliminate redundant AND/TRUNC |
+| R2L | `OPT_SCALAR` | `opt_bitwise_dist` | `OP(AND(a,c),AND(b,c))` → `AND(OP(a,b),c)` |
+| — | `OPT_SCALAR` | `opt_sext_idiom` | `x \| ((x & 2^k) ? -2^(k+1) : 0)` and `if (x & 2^k) x \|= -2^(k+1)`, with x known to fit k+1 bits → `sext(x, k+1)` as `shl`+`shr` (one `shrsli` when x is `y >> (31-k)`); the diamond is left empty for R2A. mini-rv32ima boot -5.5% (an RV32 I-type immediate goes from 5-6 instructions and a branch to 1) |
 | GVN | `OPT_CSE` | `opt_pre_oos_cse` | Dominator-tree CSE on true SSA form |
 | — | `OPT_CSE` | `opt_load_cse` | Reuse identical dominating loads (clobber-free region; const addrs skipped) |
-| — | — | `opt_frame_promote` | Scalar replacement of aggregates: each 4-byte field of a local that never escapes becomes an SSA value (stores define it, loads read it, phis built on demand at joins). Escape = a frame address reaching anything but a load/store address or a constant add; the object's extent runs to the next frame base, as in Pass H. Parameters are left in memory. `frame_promote` |
-| — | — | `opt_range_check` | `AND(LE(a,x), LE(x,b))` → `ULE(SUB(x,a), b-a)` |
-| — | — | `opt_narrow_wrap_range` | Drop braun's wrap of an unsigned char/short `x + k` when a dominating branch bounds `x` (`i < 8` before `i++`), so counted loops stay visible to down-counting |
-| — | — | `opt_scalar_promote` | Hoist load-modify-store to register accumulator phi |
-| — | — | `opt_addr_iv` | Address induction variables: replace recomputation with pointer IV |
-| — | — | `opt_lsr` | Loop strength reduction: `iv*invariant` → ADD chain |
-| — | — | `opt_downcount` | Counted loops with trip-count-only IVs → countdown form (enables P20 dbnz) |
+| — | `OPT_SCALAR` | `opt_frame_promote` | Scalar replacement of aggregates: each 4-byte field of a local that never escapes becomes an SSA value (stores define it, loads read it, phis built on demand at joins). Escape = a frame address reaching anything but a load/store address or a constant add; the object's extent runs to the next frame base, as in Pass H. Parameters are left in memory. `frame_promote` |
+| — | `OPT_SCALAR` | `opt_range_check` | `AND(LE(a,x), LE(x,b))` → `ULE(SUB(x,a), b-a)` |
+| — | `OPT_SCALAR` | `opt_narrow_wrap_range` | Drop braun's wrap of an unsigned char/short `x + k` when a dominating branch bounds `x` (`i < 8` before `i++`), so counted loops stay visible to down-counting |
+| — | `OPT_LOOP` | `opt_scalar_promote` | Hoist load-modify-store to register accumulator phi |
+| — | `OPT_LOOP` | `opt_addr_iv` | Address induction variables: replace recomputation with pointer IV |
+| — | `OPT_LOOP` | `opt_lsr` | Loop strength reduction: `iv*invariant` → ADD chain |
+| — | `OPT_LOOP` | `opt_downcount` | Counted loops with trip-count-only IVs → countdown form (enables P20 dbnz) |
 
 R2A+R2B run as a pre-OOS cleanup pass (before `compute_dominators`) to reduce the
 block count for all subsequent passes. They are **not** re-run post-OOS: OOS only
@@ -162,7 +164,7 @@ encapsulated in `run_post_oos_pipeline()`.
 | R2E | `OPT_CSE` | `opt_cse` | Dominator-tree scoped GVN; `IK_CONST` is CSE-pure, so constants materialised by the early Pass F run dedupe | dominators (block ordering) |
 | R2F | `OPT_LICM` | `opt_licm_const` | Hoist `VAL_CONST` out of loops | dominators, loop depth |
 | R2F | `OPT_LICM` | `opt_licm` | Hoist loop-invariant pure instructions | dominators, loop depth |
-| R2I | `OPT_JUMP_THREAD` | `opt_jump_thread` | Thread jumps through thin blocks | R2D (copy targets resolved) |
+| R2I | `OPT_JUMP_THREAD` | `opt_jump_thread` | Thread jumps through thin blocks (only copies and a branch); the bypassed block's live copies are duplicated into the predecessor | R2D (copy targets resolved) |
 | R2J | `OPT_UNROLL` | `opt_unroll_loops` | MVE self-loop unrolling | — |
 
 `OPT_LICM` (bit 6) gates both `opt_licm_const` and `opt_licm`. These are separate
@@ -187,8 +189,8 @@ R2J ──→ R2D(2nd)      (unroll creates copies that need propagation)
 |----|-----|------|-----------|
 | Pass A | — | Pre-color `IK_PARAM` → r1/r2/r3 | **Correctness** (ABI) |
 | Pass B | — | Pre-color call arg copies | **Correctness** (ABI) |
-| Pass C | — | `IK_NEG` → `IK_SUB(0,x)`, `IK_NOT` → `IK_EQ(x,0)` | **Correctness** (emit.c has no fallback) |
-| Pass D | — | `IK_ZEXT/TRUNC` → `IK_AND(x, mask)` | **Correctness** (emit.c has no fallback) |
+| Pass C | — | float `IK_NEG` → `IK_FSUB(0,x)`, `IK_NOT` → `IK_EQ(x,0)` (integer `IK_NEG` is kept for `neg`) | **Correctness** (emit.c has no fallback) |
+| Pass D | — | `IK_TRUNC` → `IK_AND(x, mask)` | **Correctness** (emit.c has no fallback) |
 | Pass E | `OPT_LEG_E` | `AND(AND(x,c1),c2)` → `AND(x,c1&c2)` | Optimization (reduces register pressure) |
 | Pass F | `OPT_LEG_F` | Materialize large `VAL_CONST` operands (ALU ops and float compares); also run at the start of the post-OOS pipeline | Optimization (avoids pushr/popr scratch; lets CSE/LICM see constants) |
 | Pass G | `OPT_LEG_G` | `IK_ADDR(slot) [+ k]` as a load/store base → bp-relative form (`lea`+`lll` → one F2 `ll`); `p + k` base → folded into the F3c offset when within ±511 elements | Optimization (one instruction per frame-slot access) |
@@ -197,8 +199,17 @@ R2J ──→ R2D(2nd)      (unroll creates copies that need propagation)
 | Pass H | `OPT_LEG_H` | Forward a frame-slot store to later same-sized loads (same block, or single-predecessor chain); delete stores to private slots nothing loads. Escape analysis: a slot reachable from a live `IK_ADDR` (call arg, memcpy, pointer store) is invalidated by calls and pointer stores. Pre-coloured values are forwarded through a working copy | Optimization (out-param vectors and union puns live in registers) |
 
 Passes A–D are correctness requirements — they must always run. emit.c has no
-fallback for un-lowered `IK_NEG`/`IK_NOT`/`IK_ZEXT`/`IK_TRUNC` instructions.
+fallback for un-lowered float `IK_NEG`, `IK_NOT` or `IK_TRUNC` instructions.
 Passes E–F are optimizations that reduce register pressure.
+
+Pass F's ranges are emission's, asked of the ISA table (`isa_imm_fits`): an
+ADD/SUB constant stays an operand iff it fits `addli` (`rsubli` for `k - x`),
+the other ALU constants iff they fit their F0b immediate form, an AND mask iff
+it fits `andli` or is `0xffff`, and `MOD(k, x)` is always materialised (there
+is no reverse signed mod). The allocator's in-place hint for ADD/SUB applies
+only when the constant fits `addi`. Aligning these with emission took the JPEG
+decode on CPU4 from 15,975,225 to 15,888,949 instructions (-0.54%); CoreMark
+and the ray tracer were unchanged on both ISAs, and CPU5 was unchanged.
 
 **Dependencies:**
 
@@ -257,7 +268,10 @@ is subtracted from K. The values were chosen by `tools/tune.py`, a
 coordinate-descent sweep that compiles and runs the corpus, CoreMark, the ray
 tracer and the NanoJPEG decode for each setting, checks every result, and
 keeps a change only if no workload loses more than 0.5% of its cycles.
-Rerun it after a change to the ISA or to these passes.
+Rerun it after a change to the ISA or to these passes. The ray tracer source
+is in the processor monorepo (`../../sw/raytracer/src/raytracer.c`, or the path
+in `SMALLCC_RAYTRACER`); `tune.py` skips that workload with a note when the
+file is missing.
 
 | Parameter | Pass | Meaning | CPU4 | CPU5 |
 |---|---|---|---|---|
@@ -358,8 +372,13 @@ the inlined constants above.
 #define OPT_LEG_G          (1u << 11)  // Frame-slot / pointer-offset access folding
 #define OPT_LEG_H          (1u << 12)  // Frame-slot store→load forwarding + dead private stores
 
+// SSA-form passes with no finer switch (opt.c)
+#define OPT_SCALAR         (1u << 13)  // frame promotion, known bits, sign-extension idiom,
+                                       // bitwise distribution, range checks, wrap narrowing
+#define OPT_LOOP           (1u << 14)  // scalar promotion, address IVs, strength reduction, down-counting
+
 // Presets
-#define OPT_ALL            0x1FFFu     // all 13 bits
+#define OPT_ALL            0x7FFFu     // all 15 bits
 #define OPT_NONE           0u
 #define OPT_SAFE           (OPT_FOLD_BR | OPT_DEAD_BLOCKS | OPT_COPY_PROP)
 ```
@@ -372,8 +391,12 @@ the inlined constants above.
 -O2                   OPT_ALL  — all passes (default)
 -Opass=NAME           enable single pass by name (additive)
 -Ono-pass=NAME        disable single pass by name (subtractive from default)
--Omask=0x1FFF         set exact bitmask (hex)
+-Omask=0x7FFF         set exact bitmask (hex)
 ```
+
+`-O0` runs none of the passes in the tables above, including the `OPT_SCALAR`
+and `OPT_LOOP` groups (which used to run unconditionally). An unknown `-O...`
+option or an unknown pass name is an error.
 
 Examples:
 ```bash
@@ -400,6 +423,8 @@ Examples:
 | `leg_f` | 10 | Legalize F |
 | `leg_g` | 11 | Legalize G |
 | `leg_h` | 12 | Legalize H |
+| `scalar` | 13 | `opt_frame_promote` (also needs `-Oparam=frame_promote=1`), `opt_known_bits`, `opt_sext_idiom`, `opt_bitwise_dist`, `opt_range_check`, `opt_narrow_wrap_range` |
+| `loop` | 14 | `opt_scalar_promote`, `opt_addr_iv`, `opt_lsr`, `opt_downcount` |
 
 ### Exploration Script
 
@@ -408,17 +433,17 @@ To measure pass effectiveness systematically:
 ```bash
 #!/bin/bash
 # measure_passes.sh — test each pass's contribution to CoreMark
-BASE=0x1FFF  # all on
-for bit in $(seq 0 12); do
+BASE=0x7FFF  # all on
+for bit in $(seq 0 14); do
     mask=$(printf "0x%04x" $((BASE & ~(1 << bit))))
     name=$(echo "fold_br dead_blocks copy_prop cse redundant_bool \
         narrow_loads licm jump_thread unroll \
-        leg_e leg_f leg_g leg_h" | awk "{print \$$((bit+1))}")
+        leg_e leg_f leg_g leg_h scalar loop" | awk "{print \$$((bit+1))}")
     ./smallcc -Omask=$mask -arch cpu4 -o bench/coremark/coremark.s bench/coremark/coremark_single.c 2>/dev/null
     cycles=$(./sim_c -arch cpu4 -maxsteps 4000000 bench/coremark/coremark.s 2>&1 | grep -o 'cycles:[0-9]*' | cut -d: -f2)
     echo "without $name (mask=$mask): $cycles cycles"
 done
-echo "all on (mask=0x1FFF):"
+echo "all on (mask=0x7FFF):"
 ./smallcc -arch cpu4 -o bench/coremark/coremark.s bench/coremark/coremark_single.c 2>/dev/null
 ./sim_c -arch cpu4 -maxsteps 4000000 bench/coremark/coremark.s 2>&1 | grep -o 'cycles:[0-9]*'
 ```
@@ -430,21 +455,24 @@ echo "all on (mask=0x1FFF):"
 A load or store through a volatile lvalue carries `Inst.is_volatile` (set by
 braun). Every pass that could move, merge, narrow or delete a memory access
 must skip it: `opt_licm`, `opt_load_cse`, `opt_narrow_loads`,
-`opt_scalar_promote`, IRC's dead-code pass (`is_pure_inst`) and legalize
-Pass H do. A new pass that touches loads or stores must do the same.
+`opt_scalar_promote`, `opt_frame_promote`, `opt_downcount`, IRC's dead-code
+pass and legalize Pass H do. There is one purity predicate, `inst_is_pure()`
+in `ssa.h` (a volatile load is not pure), with `inst_writes_memory()` beside
+it; every pass that deletes, moves or ignores "dead" computation asks it. A
+new pass that touches loads or stores must do the same.
 
 ## Correctness Constraints
 
 Passes that **must** always run (not gated by bitmask):
-- `split_critical_edges` — structural prerequisite for OOS
+- `split_critical_edges` — structural prerequisite for OOS; called after
+  `braun_function` and again just before `out_of_ssa`, which stops with an
+  internal error if a phi block still has a multi-successor predecessor
 - `compute_dominators` — prerequisite for OOS and several opt passes
 - `out_of_ssa` — phi elimination (correctness)
-- `opt_known_bits`, `opt_bitwise_dist` — always-on pre-OOS simplification
-- `opt_scalar_promote`, `opt_addr_iv`, `opt_lsr` — always-on pre-OOS loop transforms
 - Legalize Pass A — ABI param pre-coloring (correctness)
 - Legalize Pass B — ABI call arg pre-coloring (correctness)
 - Legalize Pass C — NEG/NOT lowering (correctness: emit.c has no fallback)
-- Legalize Pass D — ZEXT/TRUNC lowering (correctness: emit.c has no fallback)
+- Legalize Pass D — TRUNC lowering (correctness: emit.c has no fallback)
 - `irc_allocate` — register allocation (correctness)
 
 Passes gated by the bitmask are all **optimizations** — the compiler produces

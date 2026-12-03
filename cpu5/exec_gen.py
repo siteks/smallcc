@@ -170,12 +170,12 @@ def gx_zxb(s, m, w, oldpc):
 def gx_itof(s, m, w, oldpc):
     # R[rd] = itof(R[rd])
     f_rd = ((w >> 0) & 0xf)
-    s.r[f_rd] = cpu5_itof(s.r[f_rd])
+    s.r[f_rd] = cpu4_itof(s.r[f_rd])
 
 def gx_ftoi(s, m, w, oldpc):
     # R[rd] = ftoi(R[rd])
     f_rd = ((w >> 0) & 0xf)
-    s.r[f_rd] = cpu5_ftoi(s.r[f_rd])
+    s.r[f_rd] = cpu4_ftoi(s.r[f_rd])
 
 def gx_jlr(s, m, w, oldpc):
     # LR = PC; PC = R[rd]
@@ -201,12 +201,12 @@ def gx_neg(s, m, w, oldpc):
 def gx_frecip(s, m, w, oldpc):
     # R[rd] = frecip(R[rd])
     f_rd = ((w >> 0) & 0xf)
-    s.r[f_rd] = cpu5_frecip(s.r[f_rd])
+    s.r[f_rd] = cpu4_frecip(s.r[f_rd])
 
 def gx_frsqrt(s, m, w, oldpc):
     # R[rd] = frsqrt(R[rd])
     f_rd = ((w >> 0) & 0xf)
-    s.r[f_rd] = cpu5_frsqrt(s.r[f_rd])
+    s.r[f_rd] = cpu4_frsqrt(s.r[f_rd])
 
 def gx_putchar(s, m, w, oldpc):
     # putchar(R[rd])
@@ -434,42 +434,42 @@ def gx_fadd(s, m, w, oldpc):
     f_rd = ((w >> 8) & 0xf)
     f_rx = ((w >> 4) & 0xf)
     f_ry = ((w >> 0) & 0xf)
-    s.r[f_rd] = cpu5_fadd(s.r[f_rx], s.r[f_ry])
+    s.r[f_rd] = cpu4_fadd(s.r[f_rx], s.r[f_ry])
 
 def gx_fsub(s, m, w, oldpc):
     # R[rd] = fsub(R[rx], R[ry])
     f_rd = ((w >> 8) & 0xf)
     f_rx = ((w >> 4) & 0xf)
     f_ry = ((w >> 0) & 0xf)
-    s.r[f_rd] = cpu5_fsub(s.r[f_rx], s.r[f_ry])
+    s.r[f_rd] = cpu4_fsub(s.r[f_rx], s.r[f_ry])
 
 def gx_fmul(s, m, w, oldpc):
     # R[rd] = fmul(R[rx], R[ry])
     f_rd = ((w >> 8) & 0xf)
     f_rx = ((w >> 4) & 0xf)
     f_ry = ((w >> 0) & 0xf)
-    s.r[f_rd] = cpu5_fmul(s.r[f_rx], s.r[f_ry])
+    s.r[f_rd] = cpu4_fmul(s.r[f_rx], s.r[f_ry])
 
 def gx_fdiv(s, m, w, oldpc):
     # R[rd] = fdiv(R[rx], R[ry])
     f_rd = ((w >> 8) & 0xf)
     f_rx = ((w >> 4) & 0xf)
     f_ry = ((w >> 0) & 0xf)
-    s.r[f_rd] = cpu5_fdiv(s.r[f_rx], s.r[f_ry])
+    s.r[f_rd] = cpu4_fdiv(s.r[f_rx], s.r[f_ry])
 
 def gx_flt(s, m, w, oldpc):
     # R[rd] = flt(R[rx], R[ry])
     f_rd = ((w >> 8) & 0xf)
     f_rx = ((w >> 4) & 0xf)
     f_ry = ((w >> 0) & 0xf)
-    s.r[f_rd] = cpu5_flt(s.r[f_rx], s.r[f_ry])
+    s.r[f_rd] = cpu4_flt(s.r[f_rx], s.r[f_ry])
 
 def gx_fle(s, m, w, oldpc):
     # R[rd] = fle(R[rx], R[ry])
     f_rd = ((w >> 8) & 0xf)
     f_rx = ((w >> 4) & 0xf)
     f_ry = ((w >> 0) & 0xf)
-    s.r[f_rd] = cpu5_fle(s.r[f_rx], s.r[f_ry])
+    s.r[f_rd] = cpu4_fle(s.r[f_rx], s.r[f_ry])
 
 def gx_zxwor(s, m, w, oldpc):
     # R[rd] = zx(R[rx] | R[ry], 16)

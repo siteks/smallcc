@@ -1,10 +1,12 @@
 # 0002 — -O0 and -O2 disagree on a fuzz program (pre-existing)
 
-Status: OPEN (found 2026-09-24 by `tools/fuzz.py -n 300 -seed 20260924`, seed 20261101).
-Reproduced on the compiler before the September 2026 legalize/inliner work (commit 479f7da),
-so it is not caused by those changes. Three oracles agree (`-O2`→sim_c, `-runoos`, `-runirc`
-all give 0x23); `-O0`→sim_c gives 0x6b. Either the unoptimised path miscompiles this
-program or every optimising path shares a bug that -O0 avoids. Bisect with `-Omask=`.
+Status: RESOLVED (closed 2026-12-03). The program now returns 0x23 at `-O0` and `-O2`
+on cpu4 and cpu5; the divergence disappeared with the wrong-code fixes of late
+September 2026 (issues 0004 to 0011), though it was not traced to one of them. It is
+in the corpus as `tests/cases/opt/fuzz_issue_0002.c` and `fuzz_issue_0002_O0.c`.
+
+Found 2026-09-24 by `tools/fuzz.py -n 300 -seed 20260924`, seed 20261101: three oracles
+agreed (`-O2`→sim_c, `-runoos`, `-runirc` gave 0x23) while `-O0`→sim_c gave 0x6b.
 
 ```c
 unsigned garr[8];

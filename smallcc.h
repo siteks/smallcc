@@ -49,7 +49,6 @@ char  *arena_strdup(const char *s);
 //
 #define INT_SIZE       4
 #define PTR_SIZE       4
-#define FRAME_OVERHEAD 4   // CPU4 enter packs (lr<<16)|bp into one 4-byte word; params start at bp+4
 
 // ===============================================================
 // Debug Output Control
@@ -131,8 +130,8 @@ void  pp_define(const char *name, const char *body);
 void  add_include_dir(const char *dir);
 char *preprocess(const char *src, const char *filename);
 
+void next_token(void);
 char *expect(Token_kind tk);
-int expect_number();
 char *expect_ident();
 bool at_eof();
 Token *new_token(Token_kind kind, Token *cur, char *str, int len);
@@ -292,11 +291,11 @@ typedef enum
 } Namespace;
 
 typedef enum {
-    SYM_LOCAL,         // stack-allocated local  (lea -offset)
-    SYM_PARAM,         // function parameter     (lea +offset)
-    SYM_GLOBAL,        // non-static global      (immw name)
-    SYM_STATIC_GLOBAL, // file-scope static      (immw _s{tu}_{name})
-    SYM_STATIC_LOCAL,  // local-scope static     (immw _ls{id})
+    SYM_LOCAL,         // local: an SSA value, or a frame slot at bp-offset if it lives in memory
+    SYM_PARAM,         // function parameter (placed by braun.c: register or stack slot)
+    SYM_GLOBAL,        // non-static global      (label: name)
+    SYM_STATIC_GLOBAL, // file-scope static      (label: _s{tu}_{name})
+    SYM_STATIC_LOCAL,  // local-scope static     (label: _ls{id})
     SYM_EXTERN,        // extern decl            (no data allocated)
     SYM_ENUM_CONST,    // enum constant          (offset = integer value)
     SYM_BUILTIN,       // compiler-pre-declared (putchar etc.)
@@ -307,9 +306,9 @@ struct Symbol
     const char *name;
     Type   *type;
     int     offset;     // Meaning depends on symbol kind:
-                        //   SYM_GLOBAL:        byte position in global data area
-                        //   SYM_LOCAL:         accumulated local size (lea -(go+offset))
-                        //   SYM_PARAM:         bytes above bp (lea +(go+offset))
+                        //   SYM_GLOBAL:        byte position in global data area (debug prints only)
+                        //   SYM_LOCAL:         frame slot at bp - offset (finalize_local_offsets)
+                        //   SYM_PARAM:         unused
                         //   SYM_ENUM_CONST:    integer value (not an address)
                         //   SYM_STATIC_LOCAL:  local_static_counter ID (_ls{id})
     SymbolKind kind;
@@ -329,7 +328,6 @@ struct Symbol_table
     Symbol          *symbols_tail; // tail of symbols list (O(1) append)
     int             size;        // total bytes of locals declared in this scope
     int             local_offset; // running byte offset for the next SYM_LOCAL
-    int             param_offset; // running byte offset for the next SYM_PARAM (init: FRAME_OVERHEAD)
     Symbol_table    *parent;
     // Open-addressing hash keyed by (name, ns) for O(1) lookup.
     // Lazy: hash_cap=0 until the first insert.
@@ -368,9 +366,8 @@ struct Node
         // ND_LITERAL: integer/float/string value
         struct { long long ival; double fval; char *strval; int strval_len; } literal;
         // ND_CASESTMT: case constant value + assigned label id
-        struct { long long value; int label_id; } casestmt;
+        struct { long long value; } casestmt;
         // ND_DEFAULTSTMT: assigned label id
-        struct { int label_id; } defaultstmt;
     } u;
     Node            *next;       // sibling link (for linked-list children)
     int             line;        // source line where this node was parsed
@@ -408,13 +405,11 @@ Node *new_node(Node_kind kind, char *val, bool is_expr);
 
 static inline bool istype(Type *t, Type_base b) { return t && t->base == b; }
 
-#define istype_float(t)    istype(t, TB_FLOAT)
 #define istype_char(t)     istype(t, TB_CHAR)
 #define istype_uchar(t)    istype(t, TB_UCHAR)
 #define istype_short(t)    istype(t, TB_SHORT)
 #define istype_ushort(t)   istype(t, TB_USHORT)
 #define istype_enum(t)     istype(t, TB_ENUM)
-#define istype_int(t)      istype(t, TB_INT)
 #define istype_uint(t)     istype(t, TB_UINT)
 #define istype_long(t)     istype(t, TB_LONG)
 #define istype_ulong(t)    istype(t, TB_ULONG)
@@ -422,11 +417,6 @@ static inline bool istype(Type *t, Type_base b) { return t && t->base == b; }
 #define istype_array(t)    istype(t, TB_ARRAY)
 #define istype_function(t) istype(t, TB_FUNCTION)
 
-static inline bool istype_signed(Type *t)
-{
-    return t && (t->base == TB_CHAR || t->base == TB_SHORT ||
-                 t->base == TB_INT  || t->base == TB_LONG);
-}
 static inline bool istype_fp(Type *t)
 {
     return t && (t->base == TB_FLOAT || t->base == TB_DOUBLE);
@@ -451,7 +441,6 @@ void make_basic_types();
 
 void reset_types_state(void);
 void finalize_local_offsets(void);
-void shift_param_offsets_for_struct_ret(Symbol_table *param_scope);
 void insert_extern_sym(const char *name, Type *type);
 void reset_parser(void);
 
@@ -471,7 +460,6 @@ Type *elem_type(Type *t);
 int find_offset(Type *t, char *field, Type **it);
 
 // Array helpers
-int array_dimensions(Type *t);
 Type *array_elem_type(Type *t);
 
 void print_symbol_table(Symbol_table *s, int depth);

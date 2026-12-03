@@ -18,26 +18,30 @@ Deliberate deviations from C89 standard:
 
 Translation units supported, linkage in memory, no object files. Very basic preprocessor functionality.
 
-Targets a custom stack-based 32 bit processor with 16 bit address space. Also supports a RISC-like register machine variant (CPU4).
+Targets two custom 32-bit register machines with a 16-bit code/stack address space: **CPU4** (8 registers, the
+default) and the **CPU5** draft (16 registers), selected with `-arch`. Each ISA is defined by one data file
+(`cpu4/isa.py`, `cpu5/isa.py`) from which the assemblers, both simulators and the encoding docs are generated
+(`isatool/`). `sim_c` is the assembler and reference simulator.
 
 ## Compile and test
 
 ```
-# Build compiler and run tests
-make
-make test_cases_v
+# Build the compiler and the simulator, run the tests
+make smallcc sim_c
+make test
 
 # Compile and run hello world
-$ ./smallcc -o hello.s -stats tests/cases/stdlib/hello.c 
-TU    file        arena_before  arena_used
-0     ./lib/stdio.c         0     53944
-1     tests/cases/stdlib/hello.c     53944      9568
-arena total: 63512 / 16777216 bytes (0.4%)
-$ ./sim_c  hello.s 
+$ ./smallcc -o hello.s tests/cases/stdlib/hello.c
+$ ./sim_c hello.s
 Hello world
-r0:00000000 sp:1000 bp:0000 lr:0229 pc:0007 H:1
+r0:00000000 r1:00000000 r2:0000effc r3:00000000 r4:00000000 r5:00000000 r6:00000000 r7:00000000 sp:f000 bp:0000 lr:0056 pc:001b H:1 cycles:354
 
+# The same for CPU5
+$ ./smallcc -arch cpu5 -o hello.s tests/cases/stdlib/hello.c
+$ ./sim_c -arch cpu5 hello.s
 ```
+
+`make help` lists the other targets; `./smallcc -h` and `./sim_c -h` list the options.
 
 ## Documentation
 

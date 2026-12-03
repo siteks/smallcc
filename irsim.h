@@ -18,7 +18,7 @@
 
 #include <stdint.h>
 #include "ssa.h"
-#include "sx.h"
+#include "lower.h"
 
 typedef struct IrSim IrSim;
 
@@ -26,11 +26,11 @@ typedef struct IrSim IrSim;
 IrSim   *irsim_new(void);
 void     irsim_free(IrSim *sim);
 
-/* Registration — call for every Function* and every TU's sx_prog */
+/* Registration — call for every Function*, and for each batch of static
+ * objects (a TU's globals, a function's static locals). The latter also loads
+ * the string literals pending since the last strlit_mark_emitted. */
 void     irsim_add_function(IrSim *sim, Function *f);
-void     irsim_populate_globals(IrSim *sim, Sx *program);
-/* Register a string literal (from braun.c function-body strlits) */
-void     irsim_add_strlit(IrSim *sim, const char *label, const char *data, int len);
+void     irsim_populate_globals(IrSim *sim, const StaticObj *objs);
 
 /* Execution — finds "main" and calls it, returns r0 value */
 uint32_t irsim_call_main(IrSim *sim);

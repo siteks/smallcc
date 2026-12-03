@@ -64,8 +64,8 @@ if it needs the values to survive the call.
 
 **Callee-save (r4–r7, sp, bp):** the callee must preserve these. If a function
 uses any of r4–r7, it spills them to its frame in the prologue and restores in
-the epilogue. The compiler does this automatically via `insert_callee_saves`
-in `alloc.c`. `enter` saves `bp` (and packs `lr` alongside) atomically.
+the epilogue. The compiler does this automatically in `emit.c` (`emit_prologue`
+for the stores, the loads before each `ret`). `enter` saves `bp` (and packs `lr` alongside) atomically.
 
 **Scalar return value:** in `r0`. Promoted to 32 bits per the type rules
 above (a returned `char` is sign- or zero-extended into r0).
@@ -218,23 +218,22 @@ the push.
 
 ### 4.2 Variadic functions
 
-Variadic functions (`int printf(const char *fmt, ...)`) follow a hybrid
-convention:
+Variadic functions (`int printf(const char *fmt, ...)`) take **every**
+argument on the stack:
 
-- **Named parameters** before `...` are passed in registers (r1, r2, r3) up
-  to the usual 3-arg limit, with later named params on the stack.
-- **Variadic arguments** (the `...` portion) are *always* passed on the stack
-  in 4-byte slots, immediately after the named-parameter stack region. The
-  caller does not put any variadic args in registers, even if r2 or r3 would
-  be free.
+- **Named parameters** before `...` are pushed like the rest: the first is at
+  `bp+4`, the next at `bp+8`, and so on. No argument of a call to a variadic
+  function is passed in r1–r3.
+- **Variadic arguments** (the `...` portion) follow in 4-byte slots,
+  immediately after the named parameters.
 - **Default argument promotions** apply to variadic args before the push:
   `char`/`short` → `int`, `float` → `double` (where `double` is 4 bytes on
   this target, same as float).
 
 `<stdarg.h>` macros:
 - `va_list` is a pointer-sized opaque type (4 bytes on this target).
-- `va_start(ap, last_named)` initialises `ap` to point at `&last_named +
-  sizeof(last_named)` — the first variadic slot.
+- `va_start(ap, last_named)` initialises `ap` to `&last_named + 4` — the
+  first variadic slot (every slot is 4 bytes).
 - `va_arg(ap, T)` reads `*ap`, advances `ap` by `max(4, sizeof(T))`, and
   returns the value with appropriate sign/zero extension.
 - `va_end(ap)` is a no-op.
@@ -287,12 +286,10 @@ memory spontaneously). Hand-written assembly or a foreign-language caller
 invoking a struct-returning function must follow the same rule: copy the
 result out of the dead frame before the next call or push.
 
-**Vestiges of an earlier hidden-sret design** exist in the compiler but are
-inert: `make_calldesc` sets `CallDesc.hidden_sret` (no CPU4 pipeline stage
-consumes it), and the parser shifts `SYM_PARAM` offsets up by 4 for
-struct-returning definitions (`shift_param_offsets_for_struct_ret`) — but
-`braun.c` assigns parameter slots positionally (`bp+4 + 4×slot` for stack
-params), ignoring those offsets, so the visible layout is unaffected.
+An earlier design used a hidden sret parameter; its remnants in the compiler
+(`CallDesc.hidden_sret`, the parser's shifted parameter offsets) have been
+removed. `braun.c` assigns parameter slots positionally (`bp+4 + 4×slot` for
+stack params) whatever the return type.
 
 ### 4.5 Function pointers
 
@@ -355,12 +352,31 @@ compiler and used by the C runtime (`crt0`) to clear the BSS region.
 
 ### MMIO
 
-| Address | Size | Register | Access |
+The MMIO window is `0xFF00`–`0xFFFF`. The table below is what `sim_c`
+implements (`mmio_read32` / `mmio_write32` in `sim_c.c`); the table of record
+for each hardware target is `docs/memory-map.md` in the processor monorepo.
+Registers are 32-bit words at word-aligned addresses; anything not listed
+reads as 0 and ignores writes.
+
+| Address | Register | Access | `sim_c` behaviour |
 |---|---|---|---|
-| `0xFF00` | 4 B | Microsecond counter (32-bit, wraps at 2³²−1) | RO |
-| `0xFF40` | 4 B | Performance counter base (impl-defined) | RO |
-| `0xF000`–`0xFEFF` | 4 KB | ASCII framebuffer (80×30 chars) | RW (hw target only) |
-| `0xFFFF` | 1 B | Halt-condition writeback (sim_c only) | WO |
+| `0xFF00` | Cycle counter | RO | Low 32 bits of the instruction count: one per executed instruction (one per tick with `-cores`, see [multicore-sim.md](multicore-sim.md)) |
+| `0xFF1C` | `DISP_MODE` | RW | bit 0: 320×240 (else 640×480); bit 1: 8 bpp indexed (else 32 bpp XRGB). Used by the `-fb` dump |
+| `0xFF20` | Display LUT | WO | `{index[31:24], XRGB[23:0]}` sets one of 256 palette entries |
+| `0xFF24` | `CORE_ID` (default) / `LAUNCH_PCSP` (`-soc`) | RO / RW | Default: index of the reading core (0 without `-cores`). `-soc`: `{sp[31:16], pc[15:0]}` for the next context launch |
+| `0xFF28` | `NCORES` (default) / `LAUNCH_CTRL` (`-soc`) | RO / RW | Default: number of cores (1 without `-cores`). `-soc`: write `{bit 8 kill, [2:0] context}` starts that context of the tile at `LAUNCH_PCSP`, or parks it; reads 0 (never busy) |
+| `0xFF2C` | `CORE_ID` (`-soc` only) | RO | `{NCORES[15:8], tile id[7:0]}`; reads 0 without `-soc` |
+| `0xFF40`–`0xFF7C` | Performance counters | RO | Always read 0 |
+| `0xFF80` | Performance counter clear | WO | Accepted, no effect |
+| `0xFFA0` | `SDRAM_ADDR` | RW | SDRAM keyhole: word address (23 bits) |
+| `0xFFA4` | `SDRAM_WDATA` | RW | Keyhole write data |
+| `0xFFA8` | `SDRAM_CTRL` | WO | bit 0: read the addressed word into `SDRAM_RDATA`; bit 1: write `SDRAM_WDATA` to it. Completes at once |
+| `0xFFAC` | `SDRAM_RDATA` | RO | Result of the last keyhole read |
+| `0xFFB0` | `SDRAM_STATUS` | RO | Always 0 (never busy) |
+
+The 80×30 ASCII framebuffer is not MMIO: it is 2400 bytes of ordinary memory
+at `0xF000`–`0xF95F`, written by the `hw` target's `_putc` and printed by
+`sim_c -dumpfb`.
 
 The compiler does not emit MMIO accesses except via the `__putchar` builtin
 (which assembles to a single `putchar rd` instruction, opcode F1b 0x3f, not
@@ -412,7 +428,7 @@ compiler enforces each rule:
 | Stack arg layout (bp+4, +8, …) | `braun.c` (`cg_call_args` push side; param-load side) |
 | Variadic stack-only convention | `braun.c` `is_variadic` branch in param setup |
 | Struct return: callee-local + immediate caller copy-out (§4.4) | `braun.c` (return of local's address; copy-out at each consumption site) |
-| r4–r7 callee-save | `alloc.c` `insert_callee_saves` (prologue stores, epilogue loads) |
+| r4–r7 callee-save | `emit.c` `emit_prologue` (prologue stores) and the `ret` emission (epilogue loads) |
 | Struct argument copy-and-pass (§4.3) | `braun.c` `copy_struct_arg` (used by `cg_call_args` and inline arg binding) |
 | Memcpy data scratch never clobbers live registers | `legalize.c` Pass B2 + `alloc.c` dst↔operand edges for `IK_MEMCPY` |
 | Local alignment | `types.c` `do_align` in `insert_local_ident`; `braun.c` for spill homes |

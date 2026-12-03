@@ -107,6 +107,13 @@ static uint32_t derived_type_hash(Type_base base, const Type *t)
     return h;
 }
 
+// The chain a type equal to `key` would be on (key needs only its base and
+// the discriminating fields set).
+static Type *derived_chain(const Type *key)
+{
+    return type_ctx.derived_hash[derived_type_hash(key->base, key) & (TYPE_DERIVED_HASH_CAP - 1)];
+}
+
 static void derived_insert(Type *t)
 {
     uint32_t idx = derived_type_hash(t->base, t) & (TYPE_DERIVED_HASH_CAP - 1);
@@ -189,9 +196,8 @@ Type *get_qualified_type(Type *t, Type_qual q)
 
 Type *get_pointer_type(Type *pointee)
 {
-    uint32_t idx = (ptr_mix((uintptr_t)pointee) ^ ((uint32_t)TB_POINTER * 0x9e3779b1u))
-                   & (TYPE_DERIVED_HASH_CAP - 1);
-    for (Type *p = type_ctx.derived_hash[idx]; p; p = p->hash_next)
+    Type key = { .base = TB_POINTER, .u.ptr.pointee = pointee };
+    for (Type *p = derived_chain(&key); p; p = p->hash_next)
         if (p->base == TB_POINTER && p->u.ptr.pointee == pointee)
             return p;
 
@@ -207,9 +213,8 @@ Type *get_pointer_type(Type *pointee)
 
 Type *get_array_type(Type *elem, int count)
 {
-    uint32_t h   = ((uint32_t)TB_ARRAY * 0x9e3779b1u) ^ ptr_mix((uintptr_t)elem) ^ (uint32_t)count;
-    uint32_t idx = h & (TYPE_DERIVED_HASH_CAP - 1);
-    for (Type *p = type_ctx.derived_hash[idx]; p; p = p->hash_next)
+    Type key = { .base = TB_ARRAY, .u.arr = { elem, count } };
+    for (Type *p = derived_chain(&key); p; p = p->hash_next)
         if (p->base == TB_ARRAY && p->u.arr.elem == elem && p->u.arr.count == count)
             return p;
 
@@ -238,13 +243,8 @@ static bool params_match(Param *a, Param *b)
 
 Type *get_function_type(Type *ret, Param *params, bool is_variadic)
 {
-    Type key;
-    key.base           = TB_FUNCTION;
-    key.u.fn.ret       = ret;
-    key.u.fn.params    = params;
-    key.u.fn.is_variadic = is_variadic;
-    uint32_t idx = derived_type_hash(TB_FUNCTION, &key) & (TYPE_DERIVED_HASH_CAP - 1);
-    for (Type *p = type_ctx.derived_hash[idx]; p; p = p->hash_next)
+    Type key = { .base = TB_FUNCTION, .u.fn = { ret, params, is_variadic } };
+    for (Type *p = derived_chain(&key); p; p = p->hash_next)
         if (p->base == TB_FUNCTION && p->u.fn.ret == ret && p->u.fn.is_variadic == is_variadic &&
             params_match(p->u.fn.params, params))
             return p;
@@ -263,9 +263,8 @@ Type *get_function_type(Type *ret, Param *params, bool is_variadic)
 
 Type *get_struct_type(Symbol *tag, Field *members, bool is_union)
 {
-    uint32_t idx = (ptr_mix((uintptr_t)tag) ^ ((uint32_t)TB_STRUCT * 0x9e3779b1u))
-                   & (TYPE_DERIVED_HASH_CAP - 1);
-    for (Type *p = type_ctx.derived_hash[idx]; p; p = p->hash_next)
+    Type key = { .base = TB_STRUCT, .u.composite.tag = tag };
+    for (Type *p = derived_chain(&key); p; p = p->hash_next)
         if (p->base == TB_STRUCT && p->u.composite.tag == tag)
             return p;
 
@@ -281,9 +280,8 @@ Type *get_struct_type(Symbol *tag, Field *members, bool is_union)
 
 Type *get_enum_type(Symbol *tag)
 {
-    uint32_t idx = (ptr_mix((uintptr_t)tag) ^ ((uint32_t)TB_ENUM * 0x9e3779b1u))
-                   & (TYPE_DERIVED_HASH_CAP - 1);
-    for (Type *p = type_ctx.derived_hash[idx]; p; p = p->hash_next)
+    Type key = { .base = TB_ENUM, .u.enu.tag = tag };
+    for (Type *p = derived_chain(&key); p; p = p->hash_next)
         if (p->base == TB_ENUM && p->u.enu.tag == tag)
             return p;
 
@@ -471,17 +469,6 @@ Type *type2_from_decl_node(Node *node, DeclParseState ds)
 // ---------------------------------------------------------------
 // Array helpers
 // ---------------------------------------------------------------
-int array_dimensions(Type *t)
-{
-    int d = 0;
-    while (t && t->base == TB_ARRAY)
-    {
-        d++;
-        t = t->u.arr.elem;
-    }
-    return d;
-}
-
 Type *array_elem_type(Type *t)
 {
     while (t && t->base == TB_ARRAY)
@@ -913,6 +900,9 @@ void add_types_and_symbols(Node *node, DeclParseState ds, bool is_param, bool is
                     ty = get_array_type(ty->u.arr.elem, count);
             }
         }
+        // A parameter declared as an array of T is a pointer to T (C89 3.5.4.3).
+        if (is_param && ty->base == TB_ARRAY)
+            ty = get_pointer_type(ty->u.arr.elem);
         if (first_decl)
         {
             node->type = ty;
@@ -980,7 +970,6 @@ static Symbol_table *new_st_scope()
     nt->scope_type                              = ST_COMPSTMT;
     nt->scope_id                                = next_scope_id++;
     nt->parent                                  = type_ctx.curr_scope_st;
-    nt->param_offset                            = FRAME_OVERHEAD;
     // Register in flat scope list
     if (type_ctx.scope_count >= MAX_SCOPES)
         error("too many scopes in translation unit (max %d)", MAX_SCOPES);
@@ -1161,19 +1150,10 @@ static Symbol *insert_local_ident(Symbol_table *st, Type *type, const char *iden
     Symbol *n;
     if (is_param)
     {
-        // Slot size on the caller's stack. CPU4 ABI: every stack-passed argument
-        // occupies a 4-byte slot regardless of declared type — the caller pushr's
-        // 4 bytes per arg. Structs are passed via a hidden pointer (also 4 bytes).
-        // (The actual stack-arg layout in braun.c uses bp+4+idx*4; this symbol-
-        // table value mostly survives as a debug aid since cg_addr falls back to
-        // sym->offset only for unusual paths.)
-        int slot_size;
-        if (type->base == TB_STRUCT)    slot_size = PTR_SIZE;
-        else if (type->size >= 4)       slot_size = type->size;
-        else                            slot_size = 4;  // smaller types still take a 4-byte slot
-        n        = new_symbol(type, ident, st->param_offset);
+        // A parameter's place is decided by braun.c (register, or a stack
+        // slot by position: docs/abi.md §4.1), so it has no offset here.
+        n        = new_symbol(type, ident, 0);
         n->kind  = SYM_PARAM;
-        st->param_offset += slot_size;
     }
     else
     {
@@ -1219,26 +1199,6 @@ void finalize_local_offsets(void)
             if (s->ns == NS_IDENT && s->kind == SYM_LOCAL)
                 s->offset += go;
     }
-}
-
-// ---------------------------------------------------------------
-// shift_param_offsets_for_struct_ret
-// ---------------------------------------------------------------
-// When a function returns a struct, the hidden retbuf pointer occupies the
-// first parameter slot (bp+FRAME_OVERHEAD).  This function shifts all SYM_PARAM
-// symbols in the given scope up by PTR_SIZE to make room for that hidden slot.
-// Called from the parser immediately after a struct-returning function definition
-// is recognised.
-void shift_param_offsets_for_struct_ret(Symbol_table *param_scope)
-{
-    // Hidden retbuf pointer occupies one pointer-sized slot before the declared params.
-    int hidden_slot = PTR_SIZE;
-    for (Symbol *s = param_scope->symbols; s; s = s->next)
-    {
-        if (s->ns == NS_IDENT && s->kind == SYM_PARAM)
-            s->offset += hidden_slot;
-    }
-    param_scope->param_offset += hidden_slot;
 }
 
 // ---------------------------------------------------------------

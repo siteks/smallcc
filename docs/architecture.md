@@ -12,11 +12,15 @@ Runs before the tokeniser on each translation unit. Transforms raw source text i
 | `#define NAME(p, …) body` | Function-like macro; parameters substituted |
 | `#undef NAME` | Remove macro |
 | `#ifdef NAME` / `#ifndef NAME` | Conditional compilation (nestable) |
+| `#if expr` / `#elif expr` | Conditional on an integer constant expression; `defined(NAME)` and `defined NAME` are supported, an unknown identifier is 0 |
 | `#else` / `#endif` | Complement / close conditional block |
-| `#include "file"` | Resolved relative to the including file's directory |
-| `#include <file>` | Resolved in the system include directory (`set_include_dir()`) |
+| `#include "file"` | Searched in the including file's directory, then the `-I` directories |
+| `#include <file>` | Searched in the `-I` directories, then the system include directory (`set_include_dir()`) |
+| `#error text` | Stops compilation with `file:line: #error text` |
 
-Unknown directives are silently ignored. Adjacent string literals are **not** concatenated here; that is done by the tokeniser.
+Command line: `-DNAME[=VALUE]` defines a macro for every TU, `-I<dir>` (or `-I <dir>`) adds an include directory, and `-E` writes the preprocessed source to stdout. The driver also predefines `__TARGET_SIM__` or `__TARGET_HW__` according to `-target`.
+
+Other directives are silently ignored. Adjacent string literals are **not** concatenated here; that is done by the tokeniser.
 
 ### API
 
@@ -30,8 +34,14 @@ void reset_preprocessor(void);
   // Called once per TU before preprocessing begins.
 
 void set_include_dir(const char *dir);
-  // Sets the directory searched for #include <file>.
+  // Sets the system directory searched for #include <file>.
   // Called once at startup from smallcc.c using the compiler binary's directory.
+
+void add_include_dir(const char *dir);
+  // Adds a -I directory (searched for both "" and <> includes).
+
+void pp_define(const char *name, const char *body);
+  // Defines a macro (used for -D and the predefined target macro).
 ```
 
 ### System Include Directory
@@ -53,16 +63,16 @@ struct Token {
     char        *val;   // text of the token
     double      fval;   // parsed float value
     long long   ival;   // parsed integer value (also string literal length for TK_STRING)
-    int         loc;    // character position in source (legacy; prefer line/col)
-    int         line;   // 1-based line number
+    int         line;   // 1-based logical line number (original source file)
     int         col;    // 1-based column number
+    const char *filename; // original source file for this token
 };
 ```
 
 ### Token Kinds
 
 - **Delimiters**: `TK_LPAREN TK_RPAREN TK_LBRACE TK_RBRACE TK_LBRACKET TK_RBRACKET TK_COMMA TK_SEMICOLON TK_COLON TK_DOT TK_ARROW`
-- **Operators** (2-char checked before 1-char): `TK_EQ(==) TK_NE(!=) TK_GE(>=) TK_LE(<=) TK_INC(++) TK_DEC(--) TK_LOGAND(&&) TK_LOGOR(||) TK_SHIFTR(>>) TK_SHIFTL(<<) TK_ARROW(->)` then single-char: `TK_ASSIGN(=) TK_PLUS TK_MINUS TK_STAR TK_SLASH TK_AMPERSAND TK_TWIDDLE(~) TK_BANG(!) TK_BITOR(|) TK_BITXOR(^) TK_LT TK_GT TK_PERCENT TK_QUESTION`
+- **Operators** (2-char checked before 1-char): `TK_EQ(==) TK_NE(!=) TK_GE(>=) TK_LE(<=) TK_INC(++) TK_DEC(--) TK_LOGAND(&&) TK_LOGOR(||) TK_SHIFTR(>>) TK_SHIFTL(<<) TK_ARROW(->)` then single-char: `TK_ASSIGN(=) TK_PLUS TK_MINUS TK_STAR TK_SLASH TK_AMPERSAND TK_TILDE(~) TK_BANG(!) TK_BITOR(|) TK_BITXOR(^) TK_LT TK_GT TK_PERCENT TK_QUESTION`
 - **Compound assignment**: `TK_PLUS_ASSIGN TK_MINUS_ASSIGN TK_STAR_ASSIGN TK_SLASH_ASSIGN TK_AMP_ASSIGN TK_BITOR_ASSIGN TK_BITXOR_ASSIGN TK_SHIFTL_ASSIGN TK_SHIFTR_ASSIGN TK_PERCENT_ASSIGN`
 - **Literals**: `TK_CONSTINT`, `TK_CONSTFLT`, `TK_CHARACTER`, `TK_STRING`, `TK_IDENT`
 - **Keywords** (32): `auto break case char const continue default do double else enum extern float for goto if int long register return short signed sizeof static struct switch typedef union unsigned void volatile while`
@@ -156,7 +166,9 @@ postfix-suffix      → "[" expr "]"
 primary-expr        → ident | constant | string-literal | "(" expr ")"
 ```
 
-**Not yet implemented:** `register` semantics (no register allocator). `sizeof(complex_expr)` not supported (only type names and simple idents). Calling through a function-pointer stored in an array element is not implemented.
+**Not yet implemented:** `register` is parsed and ignored (the register allocator decides). `sizeof(complex_expr)` not supported (only type names and simple idents).
+
+**Array parameters decay to pointers:** a parameter declared `int a[]`, `int a[4]` or `int m[][3]` has type `int *` / `int (*)[3]`, so `sizeof` of it is the pointer size and subscripting goes through the pointer (including a pointer to an array).
 
 **Abstract declarators** in parameter lists are fully supported: `int foo(int, int)` (unnamed params) and `int (*fp)(int, int)` (function-pointer params with inner unnamed params) are both accepted.
 
@@ -264,13 +276,13 @@ For array subscripts the child is `ND_BINOP "+"` with children `[base_addr, ND_B
 Type annotation is split across three sequential passes called from `smallcc.c` after parsing:
 
 **Pass 1 — `resolve_symbols(root)`** (post-order)
-- `ND_IDENT` (`is_expr == true`): `node->type = find_symbol_st(node->st, name, NS_IDENT)->type`; `node->symbol` is also set.
-- `ND_MEMBER`: looks up the field in `lhs->type->u.composite.members`; sets `u.member.offset` and `node->type`; for `"->"` the lhs pointer is automatically dereferenced; when `u.member.is_function` (call through member fn-ptr), `node->type` is resolved to the function's return type.
+- `ND_IDENT` (`is_expr == true`): `node->type = find_symbol(node, name, NS_IDENT)->type`. An unknown name is a compile error.
 
 **Pass 2 — `derive_types(root)`** (post-order, pure — no AST mutations)
 - `ND_BINOP` (`is_expr`): `binop_result_type(lhs, rhs, op)` returns the usual-arithmetic-conversion result type; comparison/logical operators force result to `t_int`.
 - `ND_UNARYOP` (`is_expr`): `unary_result_type(operand, op)` — for `*` returns `elem_type(child->type)`; preserves parser-set types when `node->type != t_void`.
 - `ND_CAST`: result type taken from the type-declaration child.
+- `ND_MEMBER`: looks the field up in the struct type of `ch[0]` with `find_offset`; sets `u.member.offset` and `node->type`; for `"->"` the lhs pointer is dereferenced first; when `u.member.is_function` (call through a member fn-ptr), `node->type` is resolved to the function's return type. (It is done here rather than in pass 1 because it needs the type of the base expression.)
 
 **Pass 3 — `insert_coercions(root)`** (post-order, mutates AST)
 - Inserts `ND_CAST` nodes for arithmetic conversions (e.g. `char → int`, `int → long`) and for `ND_RETURNSTMT` when the expression type differs from the declared return type.
@@ -422,7 +434,6 @@ struct Symbol_table {
     Symbol      *symbols_tail; // tail pointer (O(1) append)
     int          size;         // total bytes of SYM_LOCAL symbols in this scope
     int          local_offset; // running byte offset for the next SYM_LOCAL
-    int          param_offset; // running byte offset for the next SYM_PARAM (init: FRAME_OVERHEAD)
     Symbol_table *parent;
 };
 
@@ -440,7 +451,7 @@ struct Symbol {
 **Symbol offset semantics (by `kind`):**
 - `SYM_GLOBAL`: byte position in the global data area (label index in assembly).
 - `SYM_LOCAL`: bp-relative offset below frame base; address = `lea -(local_offset)`.
-- `SYM_PARAM`: bp-relative offset above frame base; address = `lea +(param_offset)`.
+- `SYM_PARAM`: unused. `braun.c` places parameters by position: the first three in registers, the rest in 4-byte stack slots from `bp+4`.
 - `SYM_ENUM_CONST`: the integer constant value; no memory address involved.
 - `SYM_STATIC_LOCAL`: the `local_static_counter` ID; label = `_ls{offset}`.
 - `SYM_STATIC_GLOBAL`, `SYM_EXTERN`, `SYM_BUILTIN`: addressed by label name.
@@ -474,23 +485,24 @@ The compiler supports true per-TU compilation. Each file is compiled independent
 ### Invocation
 
 ```
-smallcc [-o outfile] [-stats] <source.c> [source2.c ...]
+smallcc [options] <source.c> [source2.c ...]
 ```
 
-Assembly is written to `outfile` when `-o` is given; otherwise to stdout. `-stats` prints per-TU arena allocation sizes and total arena usage to stderr.
+`smallcc -h` lists the options. Assembly is written to the `-o` file when given; otherwise to stdout. `-stats` prints per-TU arena allocation sizes and total arena usage to stderr.
 
 #### Standard Library Auto-Prepend
 
 At startup, `smallcc.c` locates the directory containing the compiler binary (`get_compiler_dir(argv[0])`), then:
 
 1. Calls `set_include_dir("$bindir/include")` so `#include <>` headers resolve correctly.
-2. Scans `$bindir/lib/*.c` alphabetically (`scan_lib_files()`). Each `.c` found there is compiled as an implicit TU **before** the user's files.
+2. Calls `collect_needed_libs()`, which reads the raw text of each user file named on the command line for `#include <name.h>` lines and, for each one that has a matching `$bindir/lib/name.c`, queues that file (once, sorted by path). It does not run the preprocessor, so an include inside a dead `#if` branch still counts, and it does not look inside included headers.
+3. Calls `collect_runtime_files()`, which adds every `.c` in `$bindir/lib/targets/<target>/` (`-target sim` or `hw`; e.g. `_putc.c`) whatever the program includes.
 
-This means `lib/stdio.c`, `lib/stdlib.c`, and `lib/string.c` are always compiled first (TUs 0–2). Their global symbols are propagated to later TUs via the `SYM_EXTERN` carry-forward mechanism in `reset_types_state()`. User code can call `printf`, `strlen`, etc. without any explicit `extern` declaration.
+These library and runtime files are compiled as implicit TUs **before** the user's files: a program that includes `<stdio.h>` gets `lib/stdio.c` and `lib/targets/sim/_putc.c` as TUs 0 and 1. Their global symbols are propagated to later TUs via the `SYM_EXTERN` carry-forward mechanism in `reset_types_state()`, so user code can call `printf`, `strlen`, etc. through the header's declarations.
 
-If `lib/` does not exist next to the binary, the scan silently returns 0 files and no lib TUs are added.
+If `lib/` does not exist next to the binary, no lib TUs are added.
 
-Each `.c` argument is one user translation unit, compiled in argument order after the lib TUs. The preamble is emitted once before the per-TU loop.
+Each `.c` argument is one user translation unit, compiled in argument order after the lib TUs. The preamble (`lib/targets/<target>/crt0_cpu4.s` if present, else `lib/crt0_cpu4.s`) is emitted once before the per-TU loop.
 
 ### Per-TU State Reset
 
@@ -507,9 +519,9 @@ reset_types_state()    // carries SYM_EXTERN symbols from previous TU's global s
 reset_preprocessor()   // clears macro table; resets include-depth counter
 ```
 
-String-literal IDs (`_lN`) are kept monotonically increasing across TUs via
-the `cpu4_strlit_id` counter threaded through `lower_globals` and
-`braun_function`.
+String-literal labels (`_lN`) come from the one literal table in `lower.c`
+(`strlit_label`), which is not reset between TUs, so they are unique across
+the whole compile and identical literals share a label.
 
 After reset, `make_basic_types()` re-populates the basic type singletons (found in the existing `types` list and reused, not duplicated).
 
@@ -556,8 +568,8 @@ The compiler supports C89-style variadic functions using `...` in the parameter 
 ### Code Generation
 
 **va_start(ap, last_param)** (`braun.c`):
-- Calculates the offset immediately after the last named parameter
-- Emits: `ap = bp + last_param.offset + last_param.size`
+- Takes the address of the last named parameter (its stack slot; every argument of a variadic function is on the stack) and adds 4
+- Emits: `ap = &last_param + 4`
 - This points `ap` to the first variadic argument on the stack
 
 **va_arg(ap, T)** (`braun.c`):
@@ -572,16 +584,16 @@ The compiler supports C89-style variadic functions using `...` in the parameter 
 
 ### Stack Layout for Variadic Calls
 
-Arguments are pushed right-to-left by the caller in 4-byte slots. Named
-parameters follow the normal convention (first three in r1–r3, the rest on
-the stack); the variadic portion is **always** passed on the stack, starting
-immediately after the named-parameter stack region. Variadic arguments are
+Arguments are pushed right-to-left by the caller in 4-byte slots. In a call
+to a variadic function every argument goes on the stack, the named ones
+included (none in r1–r3); the variadic portion starts immediately after the
+named parameters. Variadic arguments are
 accessed through the `ap` pointer which iterates forward through that area.
 
 ```
 bp+4+4*n       first variadic arg (accessed via *ap)
     ...
-bp+4           first stack-passed named param (if any)
+bp+4           first named param
 bp+0           saved (lr<<16)|bp   ← packed by enter
 ```
 
